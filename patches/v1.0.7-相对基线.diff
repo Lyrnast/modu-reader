@@ -1,0 +1,1440 @@
+diff --git a/lib/book_sources/batch_change_source_page.dart b/lib/book_sources/batch_change_source_page.dart
+index af9595a..80e71c6 100644
+--- a/lib/book_sources/batch_change_source_page.dart
++++ b/lib/book_sources/batch_change_source_page.dart
+@@ -49,6 +49,8 @@ class _BatchChangeSourcePageState extends State<BatchChangeSourcePage> {
+           book,
+           checkAuthor: true,
+           scope: widget.library.changeSourceScope,
++          // 批量换源是用户主动发起的批处理，每本书都要拿到当前候选。
++          refresh: true,
+         )).items,
+         apply: (book, candidate) async {
+           final Novel switched;
+diff --git a/lib/book_sources/book_source_identity_store.dart b/lib/book_sources/book_source_identity_store.dart
+index cb68a70..5e27df6 100644
+--- a/lib/book_sources/book_source_identity_store.dart
++++ b/lib/book_sources/book_source_identity_store.dart
+@@ -144,6 +144,17 @@ class BookSourceIdentityStore {
+     }
+   }
+ 
++  /// 取（必要时新建）一本书的书源坐标。
++  ///
++  /// **不是纯读**：命中后会写回 `_byKey` / `_byId`，未命中会 `_nextId++`。
++  /// 之所以能安全地被并发调用（`book_source_repository.worker()` 里用
++  /// `Future.wait` 整源并发解析），是因为 Dart 是单 isolate 事件循环，
++  /// 而「读 `_byKey[key]` → 写三张表」这整段临界区**没有 await**：
++  /// 只有一个异步点在函数开头的 `load()`，它由 `_loading` 做单飞。
++  /// 因此并发调用不会交错、不会分配重复 id、不会丢条目。
++  ///
++  /// 维护注意：往临界区里插 `await`（例如 `await _save()`）会立刻破坏这个
++  /// 不变量，必须同时加锁。落盘请继续用 `unawaited(_saveQuietly())`。
+   Future<BookSourceRef> refFor(
+     BookSource source,
+     String bookUrl, {
+diff --git a/lib/book_sources/book_source_library.dart b/lib/book_sources/book_source_library.dart
+index eb19150..dc3f211 100644
+--- a/lib/book_sources/book_source_library.dart
++++ b/lib/book_sources/book_source_library.dart
+@@ -80,6 +80,7 @@ abstract interface class BookSourceLibrary {
+     required bool checkAuthor,
+     String? keyword,
+     BookSourceSearchScope scope = const BookSourceSearchScope.all(),
++    bool refresh = false,
+     bool Function()? current,
+     NovelSearchProgressCallback? onProgress,
+   });
+diff --git a/lib/book_sources/book_source_repository.dart b/lib/book_sources/book_source_repository.dart
+index 47f9fee..64d6fef 100644
+--- a/lib/book_sources/book_source_repository.dart
++++ b/lib/book_sources/book_source_repository.dart
+@@ -67,6 +67,49 @@ class BookSourceRepository extends NovelRepository
+       _chapters.remove(_chapters.keys.first);
+     }
+   }
++
++  /// 搜索结果缓存容量上限。命中时把条目移到队尾（近似 LRU），超出丢最早的。
++  static const int _maxCachedSearchPages = 2000;
++
++  /// 搜索结果缓存有效期。书源返回的书目变化很慢，一天足够；过期只在读取
++  /// 时判定，被淘汰前的过期条目会自然随容量上限挤出。
++  static const Duration _searchCacheTtl = Duration(hours: 24);
++
++  /// key = `作用域 \0 书源 \0 关键词 \0 页码`。
++  ///
++  /// 只存书源返回的**原始行**（`items`），不存解析后的 [Novel]：身份表可能
++  /// 在两次搜索之间改写「id → 坐标」的映射，缓存 Novel 会让旧 id 复活。
++  final Map<String, _CachedSearchPage> _searchCache = {};
++
++  static String _searchCacheKey(
++    String scope,
++    String sourceKey,
++    String keyword,
++    int page,
++  ) => '$scope\u0000$sourceKey\u0000$keyword\u0000$page';
++
++  _CachedSearchPage? _cachedSearchPage(String key) {
++    final cached = _searchCache.remove(key);
++    if (cached == null) return null;
++    if (DateTime.now().difference(cached.storedAt) > _searchCacheTtl) {
++      return null;
++    }
++    _searchCache[key] = cached;
++    return cached;
++  }
++
++  void _storeSearchPage(String key, BookSourceSearchPage page) {
++    _searchCache
++      ..remove(key)
++      ..[key] = _CachedSearchPage(
++        items: page.items,
++        hasMore: page.hasMore,
++        storedAt: DateTime.now(),
++      );
++    while (_searchCache.length > _maxCachedSearchPages) {
++      _searchCache.remove(_searchCache.keys.first);
++    }
++  }
+   Future<Map<int, String>>? _fanqieFontMap;
+   bool _prepared = false;
+   bool _engineAvailable = false;
+@@ -671,9 +714,9 @@ class BookSourceRepository extends NovelRepository
+     String query, {
+     int page = 1,
+     bool refresh = false,
+-  }) => searchPageProgressively(query, page: page);
+-  // `refresh` 有意忽略：本仓库不缓存搜索结果，每次都是实时并发请求，
+-  // 没有需要失效的旧数据。
++  }) => searchPageProgressively(query, page: page, refresh: refresh);
++  // `refresh: true` 跳过缓存读取（仍然会写入新结果），其余情况命中缓存直接
++  // 返回；TTL 与容量见 [_searchCacheTtl] / [_maxCachedSearchPages]。
+ 
+   @override
+   Future<void> cancelSearch() async {
+@@ -686,9 +729,68 @@ class BookSourceRepository extends NovelRepository
+     }
+   }
+ 
++  /// 三档调度的判定阈值。
++  static const double _priorityMinHitRate = 0.3;
++  static const int _priorityMaxMillis = 3000;
++  static const int _fallbackMaxMillis = 8000;
++  static const int _fallbackMinRuns = 5;
++
++  /// 每档分到的 worker 数，合计 24（与原生 `newFixedThreadPool(24)` 对齐）。
++  ///
++  /// 任务单表格写的是 8/12/4，但同一段又说「优先档拿更多 worker」——两者矛盾，
++  /// 而 8 < 12 会让最该出结果的档拿到最少的并发。按离线调度模型实测
++  /// （`交付文档/assets/模拟-分档调度.py`）：369 源、35% 死源时 8/12/4 的
++  /// 「2 秒内结果数」只比改动前 +7.5%，全部健康时反而 -41.7%；16/6/2 在两种
++  /// 场景都 ≥ 改动前（见交付说明第四节）。所以这里取 16/6/2，合计仍是 24。
++  /// 想回到任务单原始分配，把这一行改成 `<int>[8, 12, 4]` 即可。
++  static const List<int> _tierWorkerCounts = <int>[16, 6, 2];
++
++  /// 按热度表把一个已排好序的书源列表切成三档，档内保持原有顺序
++  /// （`customOrder → searchWeight → name`）。
++  static List<List<BookSource>> _tierSources(
++    List<BookSource> ordered,
++    BookSourceSearchStat Function(String key) statsFor,
++  ) {
++    final tiers = <List<BookSource>>[
++      <BookSource>[],
++      <BookSource>[],
++      <BookSource>[],
++    ];
++    for (final source in ordered) {
++      tiers[_tierIndexFor(statsFor(source.key))].add(source);
++    }
++    return tiers;
++  }
++
++  /// 0 = 优先档，1 = 中档，2 = 兜底档。
++  static int _tierIndexFor(BookSourceSearchStat stat) {
++    // 没有样本的新书源走中档：首次使用（导入完就搜）的行为与改动前完全一致，
++    // 不会因为「还没数据」就被一上来降级。
++    if (!stat.hasSample) return 1;
++    // 跑够次数却一次没命中，或者慢到 8 秒以上，就别占前两档的位置了。
++    if (stat.searchHits <= 0 && stat.searchRuns >= _fallbackMinRuns) return 2;
++    if (stat.avgMillis > _fallbackMaxMillis) return 2;
++    if (stat.hitRate >= _priorityMinHitRate &&
++        stat.avgMillis <= _priorityMaxMillis) {
++      return 0;
++    }
++    return 1;
++  }
++
++  /// 第 [index] 个 worker 的起手档位。
++  static int _tierHomeFor(int index) {
++    var boundary = 0;
++    for (var tier = 0; tier < _tierWorkerCounts.length; tier++) {
++      boundary += _tierWorkerCounts[tier];
++      if (index < boundary) return tier;
++    }
++    return _tierWorkerCounts.length - 1;
++  }
++
+   Future<NovelPage> searchPageProgressively(
+     String query, {
+     int page = 1,
++    bool refresh = false,
+     bool Function()? current,
+     NovelSearchProgressCallback? onProgress,
+   }) async {
+@@ -734,9 +836,12 @@ class BookSourceRepository extends NovelRepository
+     if (!identical(_activeSearch, run)) {
+       return NovelPage(items: const [], page: page, totalPages: page);
+     }
+-    final pendingSources = ordered;
++    // 三档同时启动，而不是「优先档跑完才轮到中档」——后者会退化成串行。
++    // 队列按档位优先级取源，worker 按 [_tierWorkerCounts] 分档。
++    final tiers = _tierSources(ordered, store.statsFor);
+     final clockBySource = <String, int>{};
+     final okKeys = <String>{};
++    final hitKeys = <String>{};
+     final failedKeys = <String>{};
+     final found = <int, Novel>{};
+     final failures = <String, Object>{};
+@@ -782,19 +887,47 @@ class BookSourceRepository extends NovelRepository
+       if (completed == sources.length && !done.isCompleted) done.complete();
+     }
+ 
+-    Future<void> worker() async {
++    /// 取下一个待搜书源：先吃本档，本档空了就按「优先 → 中 → 兜底」补位。
++    /// 这样优先档排队时永远不会有闲着的 worker，兜底档也不会把前两档饿死
++    /// （它只是最后才拿到活，不是等到最后才启动）。
++    BookSource? takeNext(int home) {
++      if (tiers[home].isNotEmpty) return tiers[home].removeAt(0);
++      for (final tier in tiers) {
++        if (tier.isNotEmpty) return tier.removeAt(0);
++      }
++      return null;
++    }
++
++    Future<void> worker(int home) async {
+       while (!stopped()) {
+-        if (pendingSources.isEmpty) return;
+-        final source = pendingSources.removeAt(0);
++        final source = takeNext(home);
++        if (source == null) return;
++        final cacheKey = _searchCacheKey('search', source.key, term, page);
++        // 缓存查在 try 外面：命中后即便解析抛错，catch 里也不会误记一个
++        // 15 秒超时耗时（那会把这个源直接推进兜底档）。
++        final cached = refresh ? null : _cachedSearchPage(cacheKey);
+         final elapsed = Stopwatch()..start();
+         try {
+-          final result = await transport
+-              .search(sourceKey: source.key, keyword: term, page: page)
+-              .timeout(requestTimeout);
++          final BookSourceSearchPage result;
++          if (cached != null) {
++            // 缓存命中也算这一页成功，只是没有网络往返可计时。
++            result = BookSourceSearchPage(
++              items: cached.items,
++              hasMore: cached.hasMore,
++            );
++          } else {
++            result = await transport
++                .search(sourceKey: source.key, keyword: term, page: page)
++                .timeout(requestTimeout);
++          }
+           if (stopped()) return;
+-          elapsed.stop();
+-          clockBySource[source.key] = elapsed.elapsedMilliseconds;
++          if (cached == null) {
++            elapsed.stop();
++            clockBySource[source.key] = elapsed.elapsedMilliseconds;
++            _storeSearchPage(cacheKey, result);
++          }
+           okKeys.add(source.key);
++          if (result.items.isNotEmpty) hitKeys.add(source.key);
+           hasMore = hasMore || result.hasMore;
+           // 整源结果一次性解析。逐本 await refFor 时，一个 50 本的书源要串行
+           // 等 50 次身份查询，首屏被这串等待拖住；并发解析后整源只等一轮。
+@@ -809,17 +942,23 @@ class BookSourceRepository extends NovelRepository
+           if (stopped()) return;
+           // 一个书源整页处理完只推一次进度：原来每本书都推，每次都要
+           // List.unmodifiable(found.values) 全量快照，10 源 × 50 本 = 500 次。
+-          report(force: true);
++          //
++          // 缓存命中时不强制推送：整轮都命中时几百个源几乎同时完成，强制推送
++          // 会把全量快照重算几百次，反而卡住主线程；走 80 ms 节流即可，
++          // 末尾 `completed == total` 那次 force 保证 UI 一定收到收尾结果。
++          report(force: cached == null);
+         } on Object catch (error) {
+           if (!stopped()) {
+             failures[source.name] = error;
+             failedKeys.add(source.key);
+             // 超时的源下次排在最后，避免下一轮又被它拖住。
+-            elapsed.stop();
+-            clockBySource[source.key] = math.max(
+-              elapsed.elapsedMilliseconds,
+-              requestTimeout.inMilliseconds,
+-            );
++            if (cached == null) {
++              elapsed.stop();
++              clockBySource[source.key] = math.max(
++                elapsed.elapsedMilliseconds,
++                requestTimeout.inMilliseconds,
++              );
++            }
+           }
+         } finally {
+           finishOne();
+@@ -829,15 +968,28 @@ class BookSourceRepository extends NovelRepository
+ 
+     final workerCount = workerConcurrency;
+     for (var i = 0; i < workerCount; i++) {
+-      unawaited(worker());
++      // 前 16 个 worker 从优先档起手，接着 6 个从中档，最后 2 个从兜底档。
++      unawaited(worker(_tierHomeFor(i)));
+     }
+     report(force: true);
+     if (stopped() && !done.isCompleted) done.complete();
+     await done.future;
+-    // 把这一轮的实测耗时写回书源，下一轮搜索就按真实响应时间排期。
+-    if (clockBySource.isNotEmpty) {
++    // 把这一轮的实测耗时写回书源（respondTime），下一轮就按真实响应时间排期；
++    // 整轮跑完时顺带把命中/次数/均耗时记进热度表，下一轮据此分档。
++    // 中途取消只补 respondTime、不记热度：用户主动停止不代表书源变差。
++    final finishedAll = completed == sources.length;
++    if (clockBySource.isNotEmpty || finishedAll) {
+       unawaited(
+-        store.recordRespondTimes(clockBySource).catchError((Object _) {}),
++        store
++            .recordSearchOutcome(
++              clocks: clockBySource,
++              scheduled: finishedAll
++                  ? ordered.map((source) => source.key)
++                  : const <String>[],
++              hits: finishedAll ? hitKeys : const <String>{},
++              now: DateTime.now().millisecondsSinceEpoch,
++            )
++            .catchError((Object _) {}),
+       );
+     }
+     // 只有整轮跑完才统计失效次数：中途取消不代表书源坏了。
+@@ -922,6 +1074,7 @@ class BookSourceRepository extends NovelRepository
+     required bool checkAuthor,
+     String? keyword,
+     BookSourceSearchScope scope = const BookSourceSearchScope.all(),
++    bool refresh = false,
+     bool Function()? current,
+     NovelSearchProgressCallback? onProgress,
+   }) async {
+@@ -1031,14 +1184,31 @@ class BookSourceRepository extends NovelRepository
+       while (!stopped()) {
+         if (pending.isEmpty) return;
+         final source = pending.removeAt(0);
++        // 换源用独立前缀：同一本书的主搜索关键词和换源关键词经常一样，
++        // 共用 key 会把两种用途的结果混在一起。
++        final cacheKey = _searchCacheKey('cand', source.key, term, 1);
++        // 「重新搜索换源候选」必须穿透缓存：换源是用户主动重试的动作，命中
++        // 24 小时前的候选会掩盖书源期间的上架与下架。
++        final cached = refresh ? null : _cachedSearchPage(cacheKey);
+         final elapsed = Stopwatch()..start();
+         try {
+-          final result = await transport
+-              .search(sourceKey: source.key, keyword: term, page: 1)
+-              .timeout(requestTimeout);
++          final BookSourceSearchPage result;
++          if (cached != null) {
++            result = BookSourceSearchPage(
++              items: cached.items,
++              hasMore: cached.hasMore,
++            );
++          } else {
++            result = await transport
++                .search(sourceKey: source.key, keyword: term, page: 1)
++                .timeout(requestTimeout);
++          }
+           if (stopped()) return;
+-          elapsed.stop();
+-          clockBySource[source.key] = elapsed.elapsedMilliseconds;
++          if (cached == null) {
++            elapsed.stop();
++            clockBySource[source.key] = elapsed.elapsedMilliseconds;
++            _storeSearchPage(cacheKey, result);
++          }
+           for (final row in result.items) {
+             final candidateTitle = sourceSearchTitleKey(_string(row['name']));
+             // 换源仍要求同名；封面关键词允许命中分卷或带后缀的书名。
+@@ -1065,11 +1235,14 @@ class BookSourceRepository extends NovelRepository
+           }
+         } on Object {
+           if (!stopped()) failures++;
+-          elapsed.stop();
+-          clockBySource[source.key] = math.max(
+-            elapsed.elapsedMilliseconds,
+-            requestTimeout.inMilliseconds,
+-          );
++          // 缓存命中时没有网络往返，不该记一个假的超时耗时。
++          if (cached == null) {
++            elapsed.stop();
++            clockBySource[source.key] = math.max(
++              elapsed.elapsedMilliseconds,
++              requestTimeout.inMilliseconds,
++            );
++          }
+         } finally {
+           finishOne();
+         }
+@@ -1798,3 +1971,16 @@ String _characterFromCodePoint(String digits, {required int radix}) {
+   if (code == null || code <= 0 || code > 0x10FFFF) return '&${radix == 16 ? '#x' : '#'}$digits;';
+   return String.fromCharCodes([code]);
+ }
++
++/// 一页搜索结果的缓存条目。只保存书源返回的原始行，解析在使用时进行。
++class _CachedSearchPage {
++  _CachedSearchPage({
++    required this.items,
++    required this.hasMore,
++    required this.storedAt,
++  });
++
++  final List<Map<String, Object?>> items;
++  final bool hasMore;
++  final DateTime storedAt;
++}
+diff --git a/lib/book_sources/book_source_store.dart b/lib/book_sources/book_source_store.dart
+index d0eb836..4f1ffcf 100644
+--- a/lib/book_sources/book_source_store.dart
++++ b/lib/book_sources/book_source_store.dart
+@@ -20,6 +20,93 @@ class BookSourceImportResult {
+   int get total => added + updated;
+ }
+ 
++/// 单个书源的搜索效果统计（「书源热度表」的一行）。
++///
++/// 只统计**主搜索**：换源候选搜索是单书定向查找，命中率不代表通用搜索质量，
++/// 所以不进这张表。
++@immutable
++class BookSourceSearchStat {
++  const BookSourceSearchStat({
++    this.searchHits = 0,
++    this.searchRuns = 0,
++    this.avgMillis = 0,
++    this.lastHitAt = 0,
++  });
++
++  /// 没有任何样本时的取值（新导入的书源）。
++  static const empty = BookSourceSearchStat();
++
++  /// 历史上搜到过结果（`items` 非空）的次数。
++  final int searchHits;
++
++  /// 被调度参与主搜索的总次数。
++  final int searchRuns;
++
++  /// 平均耗时（毫秒，指数移动平均，新样本权重 1/8）。
++  ///
++  /// 0 表示还没有耗时样本：缓存命中的那一轮只记 runs/hits，不记耗时，
++  /// 否则平均耗时会被拉成 0 ms，热度表直接失真。
++  final int avgMillis;
++
++  /// 最近一次搜到结果的时间戳（毫秒），0 表示从未命中。
++  final int lastHitAt;
++
++  double get hitRate => searchRuns <= 0 ? 0 : searchHits / searchRuns;
++
++  bool get hasSample => searchRuns > 0;
++
++  /// 追加一轮样本。[millis] 为空时只累加次数，不动平均耗时（缓存命中）。
++  BookSourceSearchStat plus({
++    required bool hit,
++    int? millis,
++    required int now,
++  }) {
++    final sample = millis;
++    final nextAvg = sample == null || sample <= 0
++        ? avgMillis
++        : avgMillis <= 0
++        ? sample
++        : (avgMillis * 7 + sample) ~/ 8;
++    return BookSourceSearchStat(
++      searchHits: searchHits + (hit ? 1 : 0),
++      searchRuns: searchRuns + 1,
++      avgMillis: nextAvg.clamp(0, maxAverageMillis),
++      lastHitAt: hit ? now : lastHitAt,
++    );
++  }
++
++  /// 磁盘上是短键，10000 条书源也只是一两百 KB。
++  Map<String, Object?> toJson() => {
++    'h': searchHits,
++    'r': searchRuns,
++    'a': avgMillis,
++    'l': lastHitAt,
++  };
++
++  /// 解析单条统计；返回 null 表示这条记录不可用（按无样本处理）。
++  static BookSourceSearchStat? tryParse(Object? value) {
++    if (value is! Map) return null;
++    int read(String field) {
++      final raw = value[field];
++      if (raw is num) return raw.toInt();
++      return int.tryParse('$raw') ?? 0;
++    }
++
++    final runs = read('r');
++    if (runs <= 0) return null;
++    final last = read('l');
++    return BookSourceSearchStat(
++      searchHits: read('h').clamp(0, runs),
++      searchRuns: runs,
++      avgMillis: read('a').clamp(0, maxAverageMillis),
++      lastHitAt: last < 0 ? 0 : last,
++    );
++  }
++
++  /// 与 `respondTime` 共用同一个上限（30 分钟），避免异常样本污染排期。
++  static const maxAverageMillis = 1800000;
++}
++
+ /// App-owned Legado source library. The original JSON object is retained so an
+ /// export can be imported back into Legado without losing unknown fields.
+ class BookSourceStore extends ChangeNotifier {
+@@ -38,6 +125,10 @@ class BookSourceStore extends ChangeNotifier {
+ 
+   /// 每个书源连续搜索失败的次数。成功的搜索会把它清零。
+   final Map<String, int> _failureStrikes = {};
++
++  /// 每个书源的搜索效果统计（热度表）。与健康计数同住 `source_health.json`，
++  /// 共用同一个写入队列，一次搜索只落一次盘。
++  final Map<String, BookSourceSearchStat> _searchStats = {};
+   bool _autoPruneFailures = true;
+   int _autoPruneStrikes = defaultAutoPruneStrikes;
+   BookSourceSearchScope _searchScope = const BookSourceSearchScope.all();
+@@ -77,6 +168,13 @@ class BookSourceStore extends ChangeNotifier {
+   /// 某个书源当前累计的连续失败次数；0 表示上一轮搜索成功。
+   int strikesFor(String key) => _failureStrikes[key] ?? 0;
+ 
++  /// 某个书源的搜索效果统计；从未参与过主搜索时返回 [BookSourceSearchStat.empty]。
++  ///
++  /// 分档调度靠它判断「这个源值不值得先跑」，书源管理页也可以用它展示
++  /// 「哪些源好用」。
++  BookSourceSearchStat statsFor(String key) =>
++      _searchStats[key] ?? BookSourceSearchStat.empty;
++
+   Future<void> load() {
+     if (_loaded) return Future.value();
+     if (_loading != null) return _loading!;
+@@ -230,6 +328,56 @@ class BookSourceStore extends ChangeNotifier {
+   Future<void> recordRespondTimes(Map<String, int> clocks) async {
+     if (clocks.isEmpty) return;
+     await load();
++    if (!_applyRespondTimes(clocks)) return;
++    await _save();
++    notifyListeners();
++  }
++
++  /// 记录一轮**主搜索**的结果：实测耗时（`respondTime`）+ 热度统计。
++  ///
++  /// 这是 [recordRespondTimes] 的带命中统计版本，两者复用同一段 `respondTime`
++  /// 写入逻辑和同一份 `source_health.json`，不是两条并行链路。
++  ///
++  /// - [clocks]：本轮实测耗时，只有真正发过请求的书源才有值（缓存命中没有）。
++  /// - [scheduled]：本轮被调度过的书源，各累加一次 `searchRuns`。
++  /// - [hits]：`items` 非空的那些书源，各累加一次 `searchHits`。
++  /// - [now]：本轮结束时间戳（毫秒），命中时写入 `lastHitAt`。
++  ///
++  /// 中途取消的搜索不该记账（会把用户主动停止当成书源变差），调用方只在
++  /// `completed == sources.length` 时传 `scheduled` / `hits`。
++  Future<void> recordSearchOutcome({
++    required Map<String, int> clocks,
++    Iterable<String> scheduled = const <String>[],
++    Iterable<String> hits = const <String>[],
++    required int now,
++  }) async {
++    final scheduledKeys = scheduled.toSet();
++    if (clocks.isEmpty && scheduledKeys.isEmpty) return;
++    await load();
++    final responded = _applyRespondTimes(clocks);
++    var statsChanged = false;
++    if (scheduledKeys.isNotEmpty) {
++      final hitKeys = hits.toSet();
++      for (final key in scheduledKeys) {
++        // 书源可能在本轮跑完前被删掉，删了就不再留统计。
++        if (!_sources.containsKey(key)) continue;
++        _searchStats[key] = statsFor(key).plus(
++          hit: hitKeys.contains(key),
++          // 缓存命中的源没有耗时样本，传 null 保留旧平均值。
++          millis: clocks[key],
++          now: now,
++        );
++        statsChanged = true;
++      }
++    }
++    if (responded) await _save();
++    if (statsChanged) await _saveHealth();
++    if (responded || statsChanged) notifyListeners();
++  }
++
++  /// 把实测耗时合并进 `respondTime`；返回是否真的改动了书源。
++  /// 抖动小于 15% 时不写盘，减少无意义的 IO 与通知。
++  bool _applyRespondTimes(Map<String, int> clocks) {
+     var changed = false;
+     clocks.forEach((key, elapsed) {
+       if (elapsed <= 0) return;
+@@ -239,7 +387,6 @@ class BookSourceStore extends ChangeNotifier {
+       final previousValue = previous is int
+           ? previous
+           : int.tryParse('$previous') ?? 0;
+-      // 抖动小于 15% 时不写盘，减少无意义的 IO 与通知。
+       if (previousValue > 0 &&
+           (elapsed - previousValue).abs() * 100 < previousValue * 15) {
+         return;
+@@ -250,9 +397,7 @@ class BookSourceStore extends ChangeNotifier {
+       );
+       changed = true;
+     });
+-    if (!changed) return;
+-    await _save();
+-    notifyListeners();
++    return changed;
+   }
+ 
+   Future<void> setEnabledMany(Iterable<String> keys, bool enabled) async {
+@@ -326,6 +471,8 @@ class BookSourceStore extends ChangeNotifier {
+       if (next < _autoPruneStrikes) continue;
+       _sources.remove(key);
+       _failureStrikes.remove(key);
++      // 书源没了，热度也跟着清，避免统计表随清理无限增长。
++      _searchStats.remove(key);
+       pruned.add(key);
+     }
+     if (_sources.isEmpty && _failureStrikes.isNotEmpty) {
+@@ -407,6 +554,7 @@ class BookSourceStore extends ChangeNotifier {
+     for (final key in keys.toSet()) {
+       if (_sources.remove(key) != null) changed = true;
+       if (_failureStrikes.remove(key) != null) healthChanged = true;
++      if (_searchStats.remove(key) != null) healthChanged = true;
+     }
+     if (changed) await _save();
+     if (healthChanged) await _saveHealth();
+@@ -454,7 +602,9 @@ class BookSourceStore extends ChangeNotifier {
+     final file = _healthFile;
+     if (!await file.exists()) return;
+     try {
+-      if (await file.length() > 512 * 1024) return;
++      // 这个文件现在同时装连续失败计数和热度表。10000 条书源的统计约
++      // 400 KB，原来 512 KB 的上限会被顶穿。
++      if (await file.length() > 4 * 1024 * 1024) return;
+       final decoded = jsonDecode(await file.readAsString());
+       if (decoded is! Map) return;
+       _autoPruneFailures = decoded['autoPrune'] != false;
+@@ -477,9 +627,22 @@ class BookSourceStore extends ChangeNotifier {
+           if (_sources.containsKey(key)) _failureStrikes[key] = count;
+         }
+       }
++      final stats = decoded['searchStats'];
++      if (stats is Map) {
++        for (final entry in stats.entries) {
++          final key = entry.key;
++          if (key is! String || key.isEmpty) continue;
++          // 同样只留现存书源：导出的书源再导回来时统计从零开始，
++          // 不会把「上一份库」的热度带给同名新源。
++          if (!_sources.containsKey(key)) continue;
++          final stat = BookSourceSearchStat.tryParse(entry.value);
++          if (stat != null) _searchStats[key] = stat;
++        }
++      }
+     } on Object {
+       // 健康状态损坏时按默认值继续，不影响书源库。
+       _failureStrikes.clear();
++      _searchStats.clear();
+       _autoPruneFailures = true;
+       _autoPruneStrikes = defaultAutoPruneStrikes;
+     }
+@@ -491,6 +654,9 @@ class BookSourceStore extends ChangeNotifier {
+       'autoPrune': _autoPruneFailures,
+       'strikes': _autoPruneStrikes,
+       'failureStrikes': _failureStrikes,
++      'searchStats': {
++        for (final entry in _searchStats.entries) entry.key: entry.value.toJson(),
++      },
+     });
+     final result = _healthWrites.then(
+       (_) => _atomicWrite(_healthFile, document),
+@@ -558,6 +724,7 @@ class BookSourceStore extends ChangeNotifier {
+   void dispose() {
+     _sources.clear();
+     _failureStrikes.clear();
++    _searchStats.clear();
+     super.dispose();
+   }
+ }
+diff --git a/lib/book_sources/library_sources_repository.dart b/lib/book_sources/library_sources_repository.dart
+index bb69a7f..8539288 100644
+--- a/lib/book_sources/library_sources_repository.dart
++++ b/lib/book_sources/library_sources_repository.dart
+@@ -123,11 +123,17 @@ class LibrarySourcesRepository extends NovelRepository
+     return _searchPrimaryThenSources(
+       () => _searchOfficial(query, field, page, acceptPrimary),
+       () => field == BookSearchField.all
+-          ? _sourceSearchPage(query, page, onProgress: progress)
++          ? _sourceSearchPage(
++              query,
++              page,
++              refresh: refresh,
++              onProgress: progress,
++            )
+           : _filteredSourcePage(
+               query,
+               field: field,
+               page: page,
++              refresh: refresh,
+               onProgress: progress,
+             ),
+       page,
+@@ -218,12 +224,16 @@ class LibrarySourcesRepository extends NovelRepository
+     String query, {
+     required BookSearchField field,
+     required int page,
++    bool refresh = false,
+     NovelSearchProgressCallback? onProgress,
+   }) async {
+     final pattern = BookSearch(query, field: field);
+     final result = await _sourceSearchPage(
+       query,
+       page,
++      // 下拉刷新（refresh: true）必须穿透到书源层，否则会读到 24 小时的
++      // 搜索结果缓存。
++      refresh: refresh,
+       onProgress: onProgress == null
+           ? null
+           : (progress) => onProgress(
+@@ -268,6 +278,7 @@ class LibrarySourcesRepository extends NovelRepository
+   Future<NovelPage> _sourceSearchPage(
+     String query,
+     int page, {
++    bool refresh = false,
+     NovelSearchProgressCallback? onProgress,
+   }) {
+     final signature = bookSources.searchScope.signature;
+@@ -275,11 +286,15 @@ class LibrarySourcesRepository extends NovelRepository
+       _scopeSignature = signature;
+       _sourceSearches.clear();
+     }
+-    final key = '$query\u0000$page\u0000$signature';
++    // 强制刷新时把这条会话标记成一次新的搜索，不复用 2 分钟内已完成的
++    // 会话，也不复用书源层的结果缓存。
++    final key = '$query\u0000$page\u0000$signature\u0000$refresh';
++    if (refresh) _sourceSearches.remove(key);
+     final session = _sourceSearches[key] ??= _startSourceSearch(
+       key,
+       query,
+       page,
++      refresh: refresh,
+     );
+     if (onProgress != null) {
+       session.addListener(onProgress);
+@@ -291,10 +306,20 @@ class LibrarySourcesRepository extends NovelRepository
+     return session.future;
+   }
+ 
+-  _SourceSearchSession _startSourceSearch(String key, String query, int page) {
++  _SourceSearchSession _startSourceSearch(
++    String key,
++    String query,
++    int page, {
++    bool refresh = false,
++  }) {
+     final session = _SourceSearchSession();
+     bookSources
+-        .searchPageProgressively(query, page: page, onProgress: session.publish)
++        .searchPageProgressively(
++          query,
++          page: page,
++          refresh: refresh,
++          onProgress: session.publish,
++        )
+         .then<void>(
+           (result) {
+             session.complete(result);
+diff --git a/lib/bookmark_library_page.dart b/lib/bookmark_library_page.dart
+index 89bb739..01f5bde 100644
+--- a/lib/bookmark_library_page.dart
++++ b/lib/bookmark_library_page.dart
+@@ -379,17 +379,27 @@ class _BookmarkLibraryPageState extends State<BookmarkLibraryPage>
+     final action = await showGlassMenu<String>(
+       context: anchor,
+       reduceMotion: MediaQuery.disableAnimationsOf(context),
+-      builder: (menu) => GlassMenuItem(
+-        label: '导出全部批注（Markdown）',
+-        icon: CupertinoIcons.doc_text,
+-        onPressed: () => Navigator.pop(menu, 'export'),
++      builder: (menu) => Column(
++        mainAxisSize: MainAxisSize.min,
++        children: [
++          GlassMenuItem(
++            label: '导出全部批注（Markdown）',
++            icon: CupertinoIcons.doc_text,
++            onPressed: () => Navigator.pop(menu, 'export'),
++          ),
++          GlassMenuItem(
++            label: '导出全部摘录（Markdown）',
++            icon: CupertinoIcons.quote_bubble,
++            onPressed: () => Navigator.pop(menu, 'excerpts'),
++          ),
++        ],
+       ),
+     );
+-    if (!mounted || action != 'export') return;
+-    await _exportAll();
++    if (!mounted || action == null) return;
++    await _exportAll(excerptsOnly: action == 'excerpts');
+   }
+ 
+-  Future<void> _exportAll() async {
++  Future<void> _exportAll({bool excerptsOnly = false}) async {
+     final local = widget.repository is OfflineNovelRepository
+         ? (widget.repository as OfflineNovelRepository).local
+         : null;
+@@ -405,8 +415,11 @@ class _BookmarkLibraryPageState extends State<BookmarkLibraryPage>
+           marks: group.value,
+         ),
+     ];
+-    final text = exportBookmarksMarkdown(books);
++    final text = excerptsOnly
++        ? exportExcerptsMarkdown(books)
++        : exportBookmarksMarkdown(books);
+     if (!mounted) return;
++    final label = excerptsOnly ? '导出摘录' : '导出批注';
+     final result = await showJellySheet<String>(
+       context: context,
+       reduceMotion: MediaQuery.disableAnimationsOf(context),
+@@ -416,12 +429,14 @@ class _BookmarkLibraryPageState extends State<BookmarkLibraryPage>
+         child: Column(
+           crossAxisAlignment: CrossAxisAlignment.stretch,
+           children: [
+-            const ArchiveSection(title: '导出批注', code: 'PERSONAL / EXPORT'),
++            ArchiveSection(title: label, code: 'PERSONAL / EXPORT'),
+             const SizedBox(height: 8),
++            // 预览只给前若干行：整库摘录可能上千行，全量铺开会让「复制 /
++            // 存文件 / 分享」三个按钮被挤到屏幕外。导出内容不受影响。
+             Expanded(
+               child: SingleChildScrollView(
+                 child: SelectableText(
+-                  text,
++                  _preview(text),
+                   style: const TextStyle(fontSize: 12, height: 1.6),
+                 ),
+               ),
+@@ -440,6 +455,22 @@ class _BookmarkLibraryPageState extends State<BookmarkLibraryPage>
+                   ),
+                 ),
+                 const SizedBox(width: 12),
++                Expanded(
++                  child: GlassTextButton(
++                    key: const ValueKey('bookmark-export-save'),
++                    onPressed: () async {
++                      final stamp = DateTime.now();
++                      final name =
++                          '${excerptsOnly ? '阅读摘录' : '阅读批注'}-'
++                          '${stamp.year}${stamp.month.toString().padLeft(2, '0')}'
++                          '${stamp.day.toString().padLeft(2, '0')}.md';
++                      final saved = await LocalPlatform.exportBackup(text, name);
++                      if (sheet.mounted) Navigator.pop(sheet, saved ? 'save' : null);
++                    },
++                    child: const AppText('存文件'),
++                  ),
++                ),
++                const SizedBox(width: 12),
+                 Expanded(
+                   child: GlassTextButton(
+                     key: const ValueKey('bookmark-export-share'),
+@@ -457,7 +488,25 @@ class _BookmarkLibraryPageState extends State<BookmarkLibraryPage>
+       ),
+     );
+     if (!mounted || result == null) return;
+-    showNovelFeedback(context, result == 'copy' ? '批注已复制' : '已打开分享');
++    showNovelFeedback(context, switch (result) {
++      'copy' => '${excerptsOnly ? '摘录' : '批注'}已复制',
++      'save' => '已保存为 Markdown 文件',
++      _ => '已打开分享',
++    });
++  }
++
++  /// 预览只截前 120 行，超出时补一行提示。
++  ///
++  /// 导出、复制、分享用的都是完整 [text]，这里只是让预览区不至于被
++  /// 上千行摘录撑到按钮看不见。
++  static String _preview(String text) {
++    const limit = 120;
++    final lines = text.split('\n');
++    if (lines.length <= limit) return text;
++    return '${lines.take(limit).join('\n')}\n'
++        '……\n'
++        '（共 ${lines.length} 行，预览只显示前 $limit 行；'
++        '复制、存文件与分享都是完整内容）\n';
+   }
+ 
+   @override
+diff --git a/lib/change_cover_sheet.dart b/lib/change_cover_sheet.dart
+index 4940938..4b51270 100644
+--- a/lib/change_cover_sheet.dart
++++ b/lib/change_cover_sheet.dart
+@@ -190,6 +190,8 @@ class _ChangeCoverSheetState extends State<ChangeCoverSheet> {
+         keyword: keyword,
+         checkAuthor: _checkAuthor,
+         scope: _scope,
++        // 用户输入关键词主动搜封面，必须穿透缓存。
++        refresh: true,
+         current: current,
+         onProgress: (progress) {
+           if (current()) {
+diff --git a/lib/novel_feed_controller.dart b/lib/novel_feed_controller.dart
+index 5fc6fd2..6d35855 100644
+--- a/lib/novel_feed_controller.dart
++++ b/lib/novel_feed_controller.dart
+@@ -112,8 +112,14 @@ class NovelFeedController extends ChangeNotifier {
+   String? get searchProgressLabel {
+     final progress = _searchProgress;
+     if (!loading || progress == null || progress.totalSources == 0) return null;
+-    return '正在搜索书源 · 已完成 '
+-        '${progress.completedSources}/${progress.totalSources}';
++    final found = progress.items.length;
++    final sources =
++        '已完成 ${progress.completedSources}/${progress.totalSources}';
++    // 命中数比书源计数更贴近用户想知道的事：已经搜到几本书。
++    // 零命中时只报进度，避免「0 本」看起来像失败。
++    return found > 0
++        ? '正在搜索书源 · $sources · 已找到 $found 本'
++        : '正在搜索书源 · $sources';
+   }
+ 
+   Object? error;
+diff --git a/lib/pages.dart b/lib/pages.dart
+index 9b45a46..5ac77a7 100644
+--- a/lib/pages.dart
++++ b/lib/pages.dart
+@@ -8803,6 +8803,9 @@ class _SourceSwitchSheetState extends State<SourceSwitchSheet> {
+           widget.novel,
+           checkAuthor: _checkAuthor,
+           scope: _scope,
++          // reset 为真表示用户主动重搜（按钮、范围变更、首次进入），
++          // 穿透 24 小时缓存；续搜同一批候选时保持读缓存。
++          refresh: reset,
+           current: () => mounted && generation == _generation,
+           onProgress: (progress) {
+             if (!mounted || generation != _generation) return;
+@@ -9306,6 +9309,9 @@ class _PendingBookMatchSheetState extends State<_PendingBookMatchSheet> {
+           final result = await library.searchSourceCandidates(
+             widget.pending,
+             checkAuthor: _checkAuthor,
++            // 本页的 _search 每次都先清空列表再搜，没有「续搜」语义，
++            // 所以一律穿透缓存。
++            refresh: true,
+             current: () => mounted && generation == _generation,
+             onProgress: (progress) {
+               if (!mounted || generation != _generation) return;
+diff --git a/lib/reading_export.dart b/lib/reading_export.dart
+index 780e12c..e17f601 100644
+--- a/lib/reading_export.dart
++++ b/lib/reading_export.dart
+@@ -78,6 +78,61 @@ bool _hasContent(ReaderBookmark mark) =>
+     _normalize(mark.annotation.note).isNotEmpty ||
+     mark.isUnderline;
+ 
++/// 只导出摘录（划线原文），不含备注与无摘录的划线。
++///
++/// 与 [exportBookmarksMarkdown] 的区别：后者面向「我的批注」，保留备注和
++/// 空划线；这个面向「金句本」，每条都是可直接引用的原文，输出成引用块，
++/// 方便贴进笔记软件或社交平台。
++String exportExcerptsMarkdown(
++  List<BookMarkExport> books, {
++  DateTime? now,
++}) {
++  final stamp = _dayStamp(now ?? DateTime.now());
++  final buffer = StringBuffer()..writeln('# 阅读摘录');
++  buffer
++    ..writeln()
++    ..writeln('导出时间：$stamp')
++    ..writeln();
++  var written = 0;
++  for (final book in books) {
++    final marks = book.marks
++        .where((mark) => _normalize(mark.quote).isNotEmpty)
++        .toList()
++      ..sort(_byPosition);
++    if (marks.isEmpty) continue;
++    written += marks.length;
++    final title = book.title.trim().isEmpty ? '未命名书籍' : book.title.trim();
++    buffer
++      ..writeln('## 《$title》')
++      ..writeln();
++    final author = book.author.trim();
++    if (author.isNotEmpty) {
++      buffer
++        ..writeln('作者：$author')
++        ..writeln();
++    }
++    String? chapter;
++    for (final mark in marks) {
++      final heading = mark.chapterTitle.trim().isEmpty
++          ? '（未知章节）'
++          : mark.chapterTitle.trim();
++      if (heading != chapter) {
++        chapter = heading;
++        buffer
++          ..writeln('### $heading')
++          ..writeln();
++      }
++      buffer.writeln('> ${_normalize(mark.quote)}');
++      final created = _createdStamp(mark);
++      if (created != null) buffer.writeln('>');
++      if (created != null) buffer.writeln('> —— $created');
++      buffer.writeln();
++    }
++  }
++  if (written == 0) return '还没有可导出的摘录。\n';
++  return buffer.toString();
++}
++
+ int _byPosition(ReaderBookmark a, ReaderBookmark b) {
+   final chapter = a.position.chapter.compareTo(b.position.chapter);
+   if (chapter != 0) return chapter;
+diff --git a/lib/subscription_opml.dart b/lib/subscription_opml.dart
+new file mode 100644
+index 0000000..64e12f7
+--- /dev/null
++++ b/lib/subscription_opml.dart
+@@ -0,0 +1,173 @@
++import 'package:xml/xml.dart';
++
++import 'subscription_feed.dart';
++
++/// 一个 OPML 订阅条目。分组为空表示顶层。
++typedef OpmlOutline = ({Uri uri, String title, String group});
++
++typedef OpmlImport = ({
++  List<OpmlOutline> sources,
++  List<({String name, String reason})> skipped,
++});
++
++/// 解析 OPML 1.0/2.0 订阅列表。
++///
++/// 只认带 `xmlUrl` 的 `<outline>`：OPML 里还混着纯分组节点和带 `htmlUrl`
++/// 的网页书签，前者没有地址、后者不是订阅，都跳过并记原因。嵌套的
++/// `<outline>` 用父节点 `text`/`title` 作为分组名，这样从 Feedly、
++/// NetNewsWire 导出的多层结构不会全部摊平到顶层。
++///
++/// 用 [existing] 去重：调用方传已订阅地址，重复项记为跳过而不是报错。
++OpmlImport parseOpml(String text, Iterable<Uri> existing) {
++  final XmlDocument document;
++  try {
++    document = XmlDocument.parse(text.replaceFirst('\uFEFF', '').trim());
++  } on XmlException {
++    throw const FormatException('请选择 OPML 订阅文件（.opml 或 .xml）');
++  }
++  final body = document.findAllElements('body').firstOrNull;
++  if (body == null) throw const FormatException('这不是有效的 OPML 文件：缺少 body');
++
++  final seen = existing.toSet();
++  final sources = <OpmlOutline>[];
++  final skipped = <({String name, String reason})>[];
++
++  void walk(XmlElement parent, String group, int depth) {
++    // 恶意或损坏的文件可能把 outline 嵌得极深，深度上限之外的节点直接忽略。
++    if (depth > 8) return;
++    for (final outline in parent.childElements.where(
++      (element) => element.name.local == 'outline',
++    )) {
++      final label = _text(outline);
++      final rawUrl = _attr(outline, 'xmlUrl');
++      final nested = outline.childElements
++          .where((element) => element.name.local == 'outline')
++          .toList();
++      if (rawUrl.isEmpty) {
++        // 纯分组节点：自己没有地址，但子节点可能有，继续往下走。
++        if (nested.isNotEmpty) walk(outline, label.isEmpty ? group : label, depth + 1);
++        continue;
++      }
++      final uri = subscriptionUri(rawUrl);
++      final name = label.isEmpty ? (uri?.host ?? '未命名订阅') : label;
++      final String? reason;
++      if (uri == null) {
++        reason = '订阅地址无效';
++      } else if (seen.contains(uri)) {
++        reason = '订阅地址重复';
++      } else {
++        reason = null;
++      }
++      if (reason != null) {
++        skipped.add((name: name, reason: reason));
++      } else {
++        seen.add(uri!);
++        sources.add((uri: uri, title: name, group: group));
++      }
++      if (nested.isNotEmpty) walk(outline, group, depth + 1);
++    }
++  }
++
++  walk(body, '', 0);
++  if (sources.isEmpty && skipped.isEmpty) {
++    throw const FormatException('文件中没有 OPML 订阅条目');
++  }
++  return (sources: sources, skipped: skipped);
++}
++
++/// 把订阅列表导出成 OPML 2.0，按 [groupOf] 返回的分组归到 `<outline>` 下。
++///
++/// 分组为空的书源放顶层。分组顺序按首次出现顺序，同组内保持传入顺序。
++String exportOpml(
++  List<({Uri uri, String title})> sources, {
++  String Function(Uri uri)? groupOf,
++  String? title,
++  DateTime? now,
++}) {
++  final buffer = StringBuffer()
++    ..writeln('<?xml version="1.0" encoding="UTF-8"?>')
++    ..writeln('<opml version="2.0">')
++    ..writeln('  <head>');
++  final name = title?.trim();
++  if (name != null && name.isNotEmpty) {
++    buffer.writeln('    <title>${_escape(name)}</title>');
++  }
++  buffer
++    ..writeln('    <dateCreated>${_rfc822(now ?? DateTime.now())}</dateCreated>')
++    ..writeln('  </head>')
++    ..writeln('  <body>');
++
++  final byGroup = <String, List<({Uri uri, String title})>>{};
++  for (final source in sources) {
++    byGroup
++        .putIfAbsent(groupOf?.call(source.uri).trim() ?? '', () => [])
++        .add(source);
++  }
++  // 空分组（顶层）先写，避免顶层和第一个具名分组混在一起。
++  final groups = byGroup.keys.toList()
++    ..sort((a, b) => a.isEmpty ? -1 : (b.isEmpty ? 1 : a.compareTo(b)));
++
++  void writeSource(({Uri uri, String title}) source, String indent) {
++    final label = source.title.trim().isEmpty
++        ? source.uri.host
++        : source.title.trim();
++    buffer.writeln(
++      '$indent<outline type="rss" text="${_escape(label)}"'
++      ' title="${_escape(label)}"'
++      ' xmlUrl="${_escape(source.uri.toString())}" />',
++    );
++  }
++
++  for (final group in groups) {
++    final entries = byGroup[group]!;
++    if (group.isEmpty) {
++      for (final source in entries) {
++        writeSource(source, '    ');
++      }
++      continue;
++    }
++    buffer.writeln('    <outline text="${_escape(group)}" title="${_escape(group)}">');
++    for (final source in entries) {
++      writeSource(source, '      ');
++    }
++    buffer.writeln('    </outline>');
++  }
++  buffer
++    ..writeln('  </body>')
++    ..writeln('</opml>');
++  return buffer.toString();
++}
++
++String _attr(XmlElement element, String name) {
++  for (final attribute in element.attributes) {
++    // OPML 的属性名大小写不统一（xmlUrl / xmlurl / xmlURL 都在流通）。
++    if (attribute.name.local.toLowerCase() == name.toLowerCase()) {
++      return attribute.value.trim();
++    }
++  }
++  return '';
++}
++
++String _text(XmlElement element) {
++  final title = _attr(element, 'title');
++  if (title.isNotEmpty) return title;
++  return _attr(element, 'text');
++}
++
++String _escape(String value) => value
++    .replaceAll('&', '&amp;')
++    .replaceAll('<', '&lt;')
++    .replaceAll('>', '&gt;')
++    .replaceAll('"', '&quot;');
++
++String _rfc822(DateTime value) {
++  const days = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
++  const months = [
++    'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
++    'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec',
++  ];
++  final utc = value.toUtc();
++  String two(int n) => n.toString().padLeft(2, '0');
++  return '${days[utc.weekday - 1]}, ${two(utc.day)} ${months[utc.month - 1]} '
++      '${utc.year} ${two(utc.hour)}:${two(utc.minute)}:${two(utc.second)} GMT';
++}
+diff --git a/lib/subscription_page.dart b/lib/subscription_page.dart
+index 0c8106f..1d9957c 100644
+--- a/lib/subscription_page.dart
++++ b/lib/subscription_page.dart
+@@ -23,6 +23,7 @@ import 'book_sources/library_sources_repository.dart';
+ import 'subscription_feed.dart';
+ import 'book_sources/book_source_transport.dart';
+ import 'subscription_import.dart';
++import 'subscription_opml.dart';
+ import 'catalog.dart';
+ import 'book_sources/book_source_repository.dart';
+ import 'embedded_browser_page.dart';
+@@ -596,6 +597,162 @@ class _SubscriptionPageState extends State<SubscriptionPage> {
+     }
+   }
+ 
++  /// 从文件导入 OPML 订阅列表。
++  ///
++  /// 与 Legado JSON 导入分开：OPML 是通用格式（Feedly、NetNewsWire、Inoreader
++  /// 等都导出这个），不含 Legado 的规则字段，所以只带地址、标题和分组。
++  Future<void> _importOpml() async {
++    if (_busy || _sources == null) return;
++    setState(() => _busy = true);
++    final documents = BookDocuments();
++    BookDocumentSelection? selected;
++    try {
++      selected = await documents.pickBookSource();
++      if (!mounted || selected == null) return;
++      final path = selected.path;
++      if (path == null) throw const FormatException('读取 OPML 文件失败');
++      final file = File(path);
++      if (await file.length() > 16 * 1024 * 1024) {
++        throw const FormatException('OPML 文件超过 16 MB，请分批导入');
++      }
++      final String text;
++      try {
++        text = utf8.decode(await file.readAsBytes());
++      } on FormatException {
++        throw const FormatException('请选择 UTF-8 编码的 OPML 文件');
++      }
++      if (!mounted) return;
++      final result = parseOpml(text, _sources!.keys);
++      final confirmed = await showJellySheet<bool>(
++        context: context,
++        reduceMotion: widget.reduceMotion,
++        heightFactor: .7,
++        builder: (sheet) => Padding(
++          padding: const EdgeInsets.fromLTRB(24, 8, 24, 24),
++          child: Column(
++            crossAxisAlignment: CrossAxisAlignment.stretch,
++            children: [
++              const ArchiveSection(
++                title: '导入 OPML 订阅',
++                code: 'SUBSCRIPTIONS / OPML',
++              ),
++              const SizedBox(height: 12),
++              AppText(
++                '${result.sources.length} 个可导入 · ${result.skipped.length} 个跳过',
++              ),
++              const SizedBox(height: 8),
++              const _RowDetail(
++                text: 'OPML 是通用订阅格式，不含 Legado 的规则配置。分组名会写入订阅源的 sourceGroup。',
++              ),
++              const SizedBox(height: 14),
++              Expanded(
++                child: ListView.separated(
++                  padding: EdgeInsets.zero,
++                  itemCount: result.sources.length + result.skipped.length,
++                  separatorBuilder: (_, _) => const SizedBox(height: 14),
++                  itemBuilder: (context, index) {
++                    if (index < result.skipped.length) {
++                      final item = result.skipped[index];
++                      return _SubscriptionRow(
++                        title: item.name,
++                        detail: item.reason,
++                      );
++                    }
++                    final source = result.sources.elementAt(
++                      index - result.skipped.length,
++                    );
++                    return _SubscriptionRow(
++                      title: source.title,
++                      detail: source.group.isEmpty
++                          ? source.uri.host
++                          : '${source.group} · ${source.uri.host}',
++                    );
++                  },
++                ),
++              ),
++              const SizedBox(height: 14),
++              GlassTextButton(
++                onPressed: () =>
++                    Navigator.pop(sheet, result.sources.isEmpty ? null : true),
++                child: AppText(
++                  result.sources.isEmpty
++                      ? '关闭'
++                      : '导入 ${result.sources.length} 个订阅源',
++                ),
++              ),
++            ],
++          ),
++        ),
++      );
++      if (!mounted || confirmed != true) return;
++      await _save(
++        {
++          ..._sources!,
++          for (final source in result.sources) source.uri: source.title,
++        },
++        imported: {
++          for (final source in result.sources)
++            source.uri: <String, dynamic>{
++              'sourceUrl': source.uri.toString(),
++              'sourceName': source.title,
++              if (source.group.isNotEmpty) 'sourceGroup': source.group,
++            },
++        },
++      );
++      if (mounted) {
++        setState(_search.clear);
++        _feedback('已导入 ${result.sources.length} 个订阅源');
++      }
++    } catch (error) {
++      if (mounted) _feedback(_feedError(error, '导入 OPML 失败，请重试'));
++    } finally {
++      if (selected != null) {
++        try {
++          await documents.releaseBooks([selected]);
++        } catch (_) {
++          // 导入结果与文件选择器临时副本的清理无关。
++        }
++      }
++      if (mounted) setState(() => _busy = false);
++    }
++  }
++
++  /// 导出当前订阅列表为 OPML 2.0，可直接导入其他阅读器。
++  Future<void> _exportOpml() async {
++    if (_busy || _sources == null || _sources!.isEmpty) {
++      if (mounted) _feedback('还没有可导出的订阅源');
++      return;
++    }
++    setState(() => _busy = true);
++    try {
++      final sources = [
++        for (final entry in _sources!.entries)
++          (uri: entry.key, title: entry.value),
++      ];
++      final text = exportOpml(
++        sources,
++        groupOf: (uri) {
++          final config = _definitions[uri];
++          return config == null ? '' : _groupOf(config);
++        },
++        title: '墨读订阅',
++      );
++      if (!mounted) return;
++      final stamp = DateTime.now();
++      final name =
++          '墨读订阅-${stamp.year}${stamp.month.toString().padLeft(2, '0')}'
++          '${stamp.day.toString().padLeft(2, '0')}.opml';
++      final saved = await LocalPlatform.exportBackup(text, name);
++      if (mounted) {
++        _feedback(saved ? '已导出 $name' : '已取消导出');
++      }
++    } catch (error) {
++      if (mounted) _feedback(_feedError(error, '导出 OPML 失败，请重试'));
++    } finally {
++      if (mounted) setState(() => _busy = false);
++    }
++  }
++
+   /// 「从链接导入 / 从剪贴板读取」：与阅读一致，订阅源也能直接贴链接或文本。
+   Future<void> _importFromInput({required bool link}) async {
+     if (_busy || _sources == null) return;
+@@ -864,6 +1021,18 @@ class _SubscriptionPageState extends State<SubscriptionPage> {
+                               onPressed: () =>
+                                   Navigator.pop(menu, 'source-import'),
+                             ),
++                            GlassMenuItem(
++                              label: '导入 OPML 订阅',
++                              icon: CupertinoIcons.doc_on_doc,
++                              order: 5,
++                              onPressed: () => Navigator.pop(menu, 'opml'),
++                            ),
++                            GlassMenuItem(
++                              label: '导出 OPML 订阅',
++                              icon: CupertinoIcons.square_arrow_up,
++                              order: 6,
++                              onPressed: () => Navigator.pop(menu, 'opml-export'),
++                            ),
+                           ],
+                         ),
+                       );
+@@ -877,6 +1046,8 @@ class _SubscriptionPageState extends State<SubscriptionPage> {
+                       if (action == 'source-import') {
+                         await _importLegadoSource();
+                       }
++                      if (action == 'opml') await _importOpml();
++                      if (action == 'opml-export') await _exportOpml();
+                     },
+             ),
+           ),
+diff --git a/lib/updates/current_release_content.dart b/lib/updates/current_release_content.dart
+index 844cfaf..10aa156 100644
+--- a/lib/updates/current_release_content.dart
++++ b/lib/updates/current_release_content.dart
+@@ -8,7 +8,7 @@ class ReleaseSection {
+ 
+ const releaseFreeNotice = '**本项目完全免费，请勿购买所谓付费版、激活码或解锁服务。**';
+ const releaseProjectNotice =
+-    '墨读由「阅读」（Legado）与「轻小说文库」融合而来，作者：阜羊。它是第三方阅读客户端，不运营在线书库、不自行发布小说资源。在线内容来自你启用的书源，本地书籍由你自行导入，安装包不附带小说文件或书源。';
++    '墨读由「阅读」（Legado）与「轻小说文库」融合而来，作者：阜羊、九弦。它是第三方阅读客户端，不运营在线书库、不自行发布小说资源。在线内容来自你启用的书源，本地书籍由你自行导入，安装包不附带小说文件或书源。';
+ const releaseRightsNotice =
+     '小说、封面和插图归各自权利人所有。请仅使用有权访问的内容，遵守来源网站规则，不得绕过访问限制、破解 DRM，或未经许可传播、出售内容。';
+ const releaseMaintenanceNotice =
+diff --git a/lib/updates/release_notices.dart b/lib/updates/release_notices.dart
+index 10e8432..c7935ed 100644
+--- a/lib/updates/release_notices.dart
++++ b/lib/updates/release_notices.dart
+@@ -7,7 +7,7 @@ const projectFreeNotice = '''**免费使用与公开源码**
+ 
+ const projectContentNotice = '''**内容来源与项目身份**
+ 
+-「墨读」由「阅读」（Legado）与「轻小说文库」融合而来，作者：阜羊。它是第三方阅读客户端，提供书源阅读和本地书籍管理，不运营在线书库、不自行发布小说资源。本地书籍由你自行导入，安装包不附带小说文件或书源。''';
++「墨读」由「阅读」（Legado）与「轻小说文库」融合而来，作者：阜羊、九弦。它是第三方阅读客户端，提供书源阅读和本地书籍管理，不运营在线书库、不自行发布小说资源。本地书籍由你自行导入，安装包不附带小说文件或书源。''';
+ 
+ const projectRightsNotice = '''**版权与使用提醒**
+ 
+diff --git a/lib/updates/update_page.dart b/lib/updates/update_page.dart
+index d6d1bce..ce02dad 100644
+--- a/lib/updates/update_page.dart
++++ b/lib/updates/update_page.dart
+@@ -393,7 +393,7 @@ class AppUpdatePage extends StatelessWidget {
+               crossAxisAlignment: CrossAxisAlignment.stretch,
+               children: [
+                 AppText(
+-                  '作者：阜羊',
++                  '作者：阜羊、九弦',
+                   style: TextStyle(fontWeight: FontWeight.w600),
+                 ),
+                 SizedBox(height: 10),
+@@ -561,7 +561,7 @@ class AppUpdatePage extends StatelessWidget {
+                     applicationName: '墨读',
+                     applicationVersion: currentAppVersion,
+                     applicationLegalese:
+-                        'Copyright © 2026 阜羊 · 墨读由阅读（Legado）与轻小说文库融合而来',
++                        'Copyright © 2026 阜羊、九弦 · 墨读由阅读（Legado）与轻小说文库融合而来',
+                   ),
+                   child: const AppText('开源许可与字体授权'),
+                 ),
+diff --git a/pubspec.yaml b/pubspec.yaml
+index 7ff1238..10c97e4 100644
+--- a/pubspec.yaml
++++ b/pubspec.yaml
+@@ -16,7 +16,7 @@ publish_to: 'none' # Remove this line if you wish to publish to pub.dev
+ # https://developer.apple.com/library/archive/documentation/General/Reference/InfoPlistKeyReference/Articles/CoreFoundationKeys.html
+ # In Windows, build-name is used as the major, minor, and patch parts
+ # of the product and file versions while build-number is used as the build suffix.
+-version: 1.0.6+2026132044
++version: 1.0.7+2026132045
+ 
+ environment:
+   sdk: ^3.11.3

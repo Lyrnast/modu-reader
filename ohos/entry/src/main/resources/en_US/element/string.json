@@ -1,0 +1,16 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "文库阅读"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "Light-novel reading and local library"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "文库阅读"
+    }
+  ]
+}

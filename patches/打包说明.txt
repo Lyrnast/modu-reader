@@ -1,0 +1,5 @@
+源码版本: v1.0.7 (versionCode 2026132045)
+HEAD: a6d1092 feat(v1.0.7): 换源缓存穿透修复 + 摘录导出 + OPML 导入导出 + 九弦署名
+基线: a312274
+排除: .git、构建产物、.dart_tool/.cxx/.gradle、local.properties、key.properties、*.jks/*.apk
+提示: 源码内不含签名密钥与本机 local.properties，构建前需自行配置。

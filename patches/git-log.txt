@@ -1,0 +1,4 @@
+a6d1092 feat(v1.0.7): 换源缓存穿透修复 + 摘录导出 + OPML 导入导出 + 九弦署名
+8f543f2 refactor(store): 去掉多余的 _clampInt，int.clamp 本身返回 int
+6ccf67f feat(search): 书源热度表 + 三档并发调度 + 搜索结果缓存
+a312274 baseline: 墨读 v1.0.6 + M4 改动（小组件修复 + 搜索首屏优化）
