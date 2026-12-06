@@ -2,7 +2,7 @@
 
 - 状态：**纯盘点文档**，未移动任何代码
 - 基线：`ec80c01`｜日期：2026-12-06
-- 结论先行：`_ReaderPageState` 可以按职责切成 8 块，但要等卡 2 的测试合并后再动刀；拆分手段建议用 **mixin on State**（不改 widget 树、不改 setState 语义），一块一个 commit，回滚即 revert。
+- 结论先行：`_ReaderPageState` 有 **9 个候选拆分块**（A–I；另有 J 生命周期，不建议拆），但要等卡 2 的测试合并后再动刀；拆分手段建议用 **mixin on State**（不改 widget 树、不改 setState 语义），一块一个 commit，回滚即 revert。
 
 ---
 
