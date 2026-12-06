@@ -9,6 +9,7 @@ import 'package:flutter/services.dart' show PlatformException, rootBundle;
 import '../book_identity.dart';
 import '../catalog.dart';
 import '../official_books.dart';
+import '../performance_preferences.dart';
 import 'book_source.dart';
 import 'book_source_downloader.dart';
 import 'book_source_images.dart';
@@ -33,16 +34,29 @@ class BookSourceRepository extends NovelRepository
     required this.identities,
     this.transport = const BookSourceTransport(),
     this.requestTimeout = const Duration(seconds: 15),
-    this.concurrency = 24,
+    int? concurrency,
     BookSourceDownloader? downloader,
-  }) : downloader = downloader ?? BookSourceDownloader();
+  })  : _concurrency = concurrency ?? defaultSearchConcurrency,
+        downloader = downloader ?? BookSourceDownloader();
 
   final BookSourceStore store;
   final BookSourceIdentityStore identities;
   final BookSourceTransport transport;
   final BookSourceDownloader downloader;
   final Duration requestTimeout;
-  final int concurrency;
+
+  /// 搜索并发上限。默认 [defaultSearchConcurrency]（24，与原生线程池一致），
+  /// 由 [applyPerformancePreferences] 按性能档位调整；档位不变时值也不变，
+  /// 所以默认档下与改动前完全一致。
+  int _concurrency;
+  int get concurrency => _concurrency;
+
+  /// 应用性能档位：默认档恢复 24，低性能档降到 8（取舍见
+  /// [PerformancePreferences.searchConcurrency]）。分档调度逻辑本身不受影响，
+  /// 只是 worker 总数按同一比例缩放。
+  void applyPerformancePreferences(PerformancePreferences preferences) {
+    _concurrency = preferences.searchConcurrency;
+  }
   final Map<int, Novel> _books = {};
   final Map<int, List<NovelChapter>> _chapters = {};
 
@@ -155,6 +169,14 @@ class BookSourceRepository extends NovelRepository
     final repository = BookSourceRepository(
       store: store,
       identities: identities,
+    );
+    // 性能档位决定搜索并发（默认 24，低性能档 8）。先取当前值，再订阅后续切换；
+    // 这个仓库与 App 同生命周期，所以不摘监听。
+    repository.applyPerformancePreferences(performancePreferencesSignal.value);
+    performancePreferencesSignal.addListener(
+      () => repository.applyPerformancePreferences(
+        performancePreferencesSignal.value,
+      ),
     );
     if (loadError != null) {
       repository
@@ -735,15 +757,61 @@ class BookSourceRepository extends NovelRepository
   static const int _fallbackMaxMillis = 8000;
   static const int _fallbackMinRuns = 5;
 
-  /// 每档分到的 worker 数，合计 24（与原生 `newFixedThreadPool(24)` 对齐）。
+  /// 三档 worker 的分配比例 16:6:2（合计 24）。
   ///
-  /// 任务单表格写的是 8/12/4，但同一段又说「优先档拿更多 worker」——两者矛盾，
-  /// 而 8 < 12 会让最该出结果的档拿到最少的并发。按离线调度模型实测
-  /// （`交付文档/assets/模拟-分档调度.py`）：369 源、35% 死源时 8/12/4 的
-  /// 「2 秒内结果数」只比改动前 +7.5%，全部健康时反而 -41.7%；16/6/2 在两种
-  /// 场景都 ≥ 改动前（见交付说明第四节）。所以这里取 16/6/2，合计仍是 24。
-  /// 想回到任务单原始分配，把这一行改成 `<int>[8, 12, 4]` 即可。
-  static const List<int> _tierWorkerCounts = <int>[16, 6, 2];
+  /// 底座仍是「优先档拿最多并发」：任务单表格写的是 8/12/4，但同一段又说
+  /// 「优先档拿更多 worker」——两者矛盾，而 8 < 12 会让最该出结果的档拿到
+  /// 最少的并发。按离线调度模型实测（`交付文档/assets/模拟-分档调度.py`）：
+  /// 369 源、35% 死源时 8/12/4 的「2 秒内结果数」只比改动前 +7.5%，全部健康
+  /// 时反而 -41.7%；16/6/2 在两种场景都 ≥ 改动前（见交付说明第四节）。
+  ///
+  /// 这里存的是**比例**而不是绝对数：总并发由性能档位决定（见
+  /// [concurrency]），[tierWorkerCountsFor] 按同一比例缩放，默认档 24 时
+  /// 结果仍是 16/6/2。
+  static const List<int> _tierWorkerRatios = <int>[16, 6, 2];
+  static const int _tierWorkerRatioSum = defaultSearchConcurrency;
+
+  /// 把总并发 [total] 按 [_tierWorkerRatios] 分配成三档 worker 数。
+  ///
+  /// 默认档（24）结果就是 16/6/2，与原分配逐字相同；低性能档（8）是 5/2/1。
+  /// 缩到很小时会按下面的规则修正，保证没有哪一档被算成 0，否则那一档的书源
+  /// 只能等别的档跑空才被取到，分档就失去意义。
+  static List<int> tierWorkerCountsFor(int total) {
+    final counts = <int>[0, 0, 0];
+    if (total <= 0) return counts;
+    var assigned = 0;
+    for (var i = 0; i < _tierWorkerRatios.length; i++) {
+      final share = i == _tierWorkerRatios.length - 1
+          ? total - assigned
+          : (_tierWorkerRatios[i] * total) ~/ _tierWorkerRatioSum;
+      counts[i] = share < 0 ? 0 : share;
+      assigned += counts[i];
+    }
+    // 修正 1：优先档不能是 0。唯一的 worker 必须从优先档起手，
+    // 否则优先档的书源要等兜底档跑空才轮到。
+    if (counts[0] == 0) {
+      final donor = counts[1] >= counts[2] ? 1 : 2;
+      if (counts[donor] > 0) {
+        counts[donor]--;
+        counts[0]++;
+      }
+    }
+    // 修正 2：总并发够分时，三档都要有人在起手位。
+    if (total >= 3) {
+      for (var tier = 0; tier < counts.length; tier++) {
+        if (counts[tier] > 0) continue;
+        var donor = 0;
+        for (var other = 1; other < counts.length; other++) {
+          if (counts[other] > counts[donor]) donor = other;
+        }
+        if (counts[donor] > 1) {
+          counts[donor]--;
+          counts[tier]++;
+        }
+      }
+    }
+    return counts;
+  }
 
   /// 按热度表把一个已排好序的书源列表切成三档，档内保持原有顺序
   /// （`customOrder → searchWeight → name`）。
@@ -777,14 +845,14 @@ class BookSourceRepository extends NovelRepository
     return 1;
   }
 
-  /// 第 [index] 个 worker 的起手档位。
-  static int _tierHomeFor(int index) {
+  /// 第 [index] 个 worker 的起手档位，按 [counts]（三档 worker 数）划分。
+  static int _tierHomeFor(int index, List<int> counts) {
     var boundary = 0;
-    for (var tier = 0; tier < _tierWorkerCounts.length; tier++) {
-      boundary += _tierWorkerCounts[tier];
+    for (var tier = 0; tier < counts.length; tier++) {
+      boundary += counts[tier];
       if (index < boundary) return tier;
     }
-    return _tierWorkerCounts.length - 1;
+    return counts.length - 1;
   }
 
   Future<NovelPage> searchPageProgressively(
@@ -827,8 +895,8 @@ class BookSourceRepository extends NovelRepository
       });
     // 并发跟随可用书源数缩放，上限受原生线程池（24）约束。
     final workerConcurrency = math.min(
-      math.max(concurrency, 1),
-      math.min(ordered.length, 24),
+      math.max(_concurrency, 1),
+      math.min(ordered.length, _concurrency),
     );
     final run = Object();
     _activeSearch = run;
@@ -967,9 +1035,10 @@ class BookSourceRepository extends NovelRepository
     }
 
     final workerCount = workerConcurrency;
+    // 三档 worker 数按同一比例跟随总并发缩放（默认 24 时即 16/6/2）。
+    final tierWorkerCounts = tierWorkerCountsFor(workerConcurrency);
     for (var i = 0; i < workerCount; i++) {
-      // 前 16 个 worker 从优先档起手，接着 6 个从中档，最后 2 个从兜底档。
-      unawaited(worker(_tierHomeFor(i)));
+      unawaited(worker(_tierHomeFor(i, tierWorkerCounts)));
     }
     report(force: true);
     if (stopped() && !done.isCompleted) done.complete();
@@ -1250,8 +1319,8 @@ class BookSourceRepository extends NovelRepository
     }
 
     final workerCount = math.min(
-      math.max(concurrency, 1),
-      math.min(ordered.length, 24),
+      math.max(_concurrency, 1),
+      math.min(ordered.length, _concurrency),
     );
     for (var i = 0; i < workerCount; i++) {
       unawaited(worker());

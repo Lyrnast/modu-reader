@@ -511,6 +511,8 @@ class LibraryState extends ChangeNotifier {
       ])
         key: _prefs.get(key),
     });
+    // 让数据层（书源搜索并发）在首帧之前就拿到正确档位。
+    performancePreferencesSignal.value = _performance;
     _eink = EinkPreferences.fromRecords({
       EinkPreferences.preferenceKey: _prefs.get(EinkPreferences.preferenceKey),
     });
@@ -3584,6 +3586,7 @@ class LibraryState extends ChangeNotifier {
       // visible mode different from the one restored on the next launch.
       await _commitLibraryRecords(value.toRecords());
       _performance = value;
+      performancePreferencesSignal.value = value;
       if (!_disposed) {
         _application.notifyListeners();
         _appearance.notifyListeners();
@@ -4209,6 +4212,8 @@ class LibraryState extends ChangeNotifier {
             for (final key in _performance.toRecords().keys)
               if (records.containsKey(key)) key: records[key],
           });
+          // 备份恢复后同样要把档位广播出去，否则搜索并发还停在旧值。
+          performancePreferencesSignal.value = _performance;
           if (records[EinkPreferences.preferenceKey] case final bool value) {
             _eink = _eink.copyWith(enabled: value);
           }
