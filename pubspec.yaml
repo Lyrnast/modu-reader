@@ -74,6 +74,9 @@ dev_dependencies:
   # package. See that file for information about deactivating specific lint
   # rules and activating additional ones.
   flutter_lints: ^6.0.0
+  # 单元测试只用 SDK 自带的 flutter_test，不引第三方测试框架。
+  flutter_test:
+    sdk: flutter
   shared_preferences_platform_interface: ^2.4.1
   path_provider_platform_interface: ^2.1.3
   vm_service: 15.3.0
