@@ -35,6 +35,22 @@ const _singleUrl =
 const _errorDetail = '订阅源加载失败时会带上具体原因（HTTP 状态、解析报错或网络异常摘要），不再是笼统的「请检查网络后重试」。';
 const _recall =
     '阅读时选中任意词句，工具条新增「前文回溯」：软件会从你读到的位置往前逐章检索这个词句，弹出窗口列出所有更早的出现位置并显示上下文，只看前文、绝不显示后文，避免剧透；点任意一条直接跳回原处。默认只查已缓存章节，可随时点「联网检索未缓存的章节」。整句在前面没有原样重复时，可一键改用句内片段重查。';
+const _perfConcurrency =
+    '低性能档（省电 / 电子墨水）下，书源搜索的并发上限从固定 24 降到 8，发热与掉帧明显缓解；'
+    '默认档仍为 24，搜索行为与上一版完全一致。';
+const _testHarness =
+    '新增单元测试基建：章节标题解析与预下载章序两个纯函数模块共 30 个用例，'
+    '覆盖空输入、越界、重复标题等边界；产品代码零改动。';
+const _docsAndChangelog =
+    '补齐工程文档：内置书源「逻辑源 + 镜像列表」数据草案（27 条入口归并为 18 个逻辑源）、'
+    '离线缓存配额与回溯索引两份设计方案（均未实装）、两个巨型文件的拆分盘点，'
+    '以及 CHANGELOG 缺失的 1.0.x 说明。';
+const _maintenanceChanges = [
+  _perfConcurrency,
+  _testHarness,
+  _docsAndChangelog,
+];
+
 const _changes = [
   _recall,
   _discoveryShelf,
@@ -73,7 +89,13 @@ $releaseRightsNotice
 
 **$currentReleaseSourcePolicy**
 
-### 本次更新
+### 本次更新（1.1.0）
+
+- $_perfConcurrency
+- $_testHarness
+- $_docsAndChangelog
+
+### 功能一览（沿用 1.0.8）
 
 - $_shelfSelection
 - $_bookOverrides
@@ -98,16 +120,18 @@ const currentReleaseNotes = publicReleaseNotes;
 const currentReleaseSummary = [
   releaseFreeNotice,
   currentReleaseSourcePolicy,
+  ..._maintenanceChanges,
   ..._changes,
   releaseMaintenanceNotice,
 ];
 const currentReleaseSections = [
-  ReleaseSection('本次更新与后续维护', [
-    ..._changes,
+  ReleaseSection('1.1.0 维护更新', [
+    ..._maintenanceChanges,
     releaseMaintenanceNotice,
     _androidInstall,
     _iosInstall,
     _harmonyInstall,
     _backup,
   ]),
+  ReleaseSection('1.0.8 功能（本版沿用）', [..._changes]),
 ];
