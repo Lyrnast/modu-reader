@@ -9,6 +9,7 @@ import 'local_books.dart';
 import 'offline_repository.dart';
 import 'reader_content.dart' show ReaderContent, readerIllustrationUrl;
 import 'reader_find.dart';
+import 'reader_recall_index.dart';
 
 /// 一处更早的命中。段落索引与段内 UTF-16 偏移都对应阅读器实际显示的正文
 /// （与 [ReaderHighlightText] 的坐标一致），因此可以直接交给现有的定位与高亮。
@@ -176,13 +177,24 @@ Stream<RecallResult> recallEarlier({
   var scanned = 0, missing = 0, failed = 0, truncated = false;
   var lowest = math.min(from, novel.chapters.length - 1);
   var next = lowest;
+  // 章节候选索引（O8 MVP）：只用来跳过「确定不可能命中」的章节，
+  // 命中判定仍是下面的逐段扫描，所以结果与不建索引时逐条一致。
+  final candidates = await _recallCandidates(repository, novel.id, term);
   while (next >= floor) {
     if (!current()) return;
     final indexes = <int>[];
-    for (var index = next; index >= floor && indexes.length < batch; index--) {
-      indexes.add(index);
+    var cursor = next;
+    while (cursor >= floor && indexes.length < batch) {
+      if (candidates == null ||
+          !candidates.skippable(cursor) ||
+          cursor == boundaryChapter) {
+        indexes.add(cursor);
+      }
+      cursor--;
     }
-    next = indexes.last - 1;
+    next = cursor;
+    // 剩下已到头的章节都被索引判定为不可能命中，直接结束。
+    if (indexes.isEmpty) break;
     final loaded = await Future.wait([
       for (final index in indexes)
         index == boundaryChapter && boundaryParagraphs != null
@@ -613,4 +625,14 @@ class _ReaderRecallSheetState extends State<ReaderRecallSheet> {
       ),
     );
   }
+}
+
+/// 取该书的回溯章节候选；非离线仓库（例如纯网络演示仓库）时返回 null。
+Future<RecallCandidates?> _recallCandidates(
+  NovelRepository repository,
+  int novelId,
+  String term,
+) async {
+  if (repository is! OfflineNovelRepository) return null;
+  return RecallIndex.forCache(repository.cache.directory).candidates(novelId, term);
 }

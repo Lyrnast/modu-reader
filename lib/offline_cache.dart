@@ -7,6 +7,7 @@ import 'package:flutter/foundation.dart';
 import 'package:path_provider/path_provider.dart';
 
 import 'catalog.dart';
+import 'reader_recall_index.dart';
 import 'ui_notifiers.dart';
 
 const _bodyFormatMarker = '\u0000WK-BODY-${OfflineCacheStore.bodyFormat}\n';
@@ -23,6 +24,7 @@ class OfflineBook {
     required this.novel,
     required this.chapterBytes,
     this.illustrationBytes = const {},
+    this.lastTouched,
   }) : chapterIds = Set.unmodifiable(
          novel.chapters.map((chapter) => chapter.id),
        ),
@@ -40,6 +42,7 @@ class OfflineBook {
     required this.chapterIds,
     required this.cachedCount,
     required this.bytes,
+    required this.lastTouched,
   });
   final Novel novel;
   final Map<int, int> chapterBytes;
@@ -48,6 +51,10 @@ class OfflineBook {
   final int cachedCount;
   final int bytes;
 
+  /// 这本书最近一次落盘的时间，配额淘汰按它做 LRU。
+  /// 扫描时取目录内 `book.json` 与正文文件 mtime 的最大值；写入时就地更新。
+  final DateTime? lastTouched;
+
   OfflineBook _withChapter(int id, int size) => OfflineBook._(
     novel: novel,
     chapterBytes: Map.unmodifiable({...chapterBytes, id: size}),
@@ -55,6 +62,7 @@ class OfflineBook {
     chapterIds: chapterIds,
     cachedCount: cachedCount + (chapterBytes.containsKey(id) ? 0 : 1),
     bytes: bytes - (chapterBytes[id] ?? 0) + size,
+    lastTouched: DateTime.now(),
   );
 
   OfflineBook _withIllustration(String url, int size) => OfflineBook._(
@@ -64,6 +72,7 @@ class OfflineBook {
     chapterIds: chapterIds,
     cachedCount: cachedCount,
     bytes: bytes - (illustrationBytes[url] ?? 0) + size,
+    lastTouched: DateTime.now(),
   );
 }
 
@@ -77,6 +86,24 @@ class OfflineCacheStore extends ChangeNotifier {
   static const bodyFormat = 4;
   static const maxBodyBytes = 8 * 1024 * 1024;
   static const maxIllustrationBytes = 8 * 1024 * 1024;
+
+  /// 离线缓存总量上限：默认 512 MB，低性能档 256 MB。
+  ///
+  /// 原来是「只有单项上限、没有总量上限」，缓存多少本都不回收，长期使用会把
+  /// 设备撑满。上限只管自动淘汰，不影响用户手动清除缓存。
+  static const defaultLimitBytes = 512 * 1024 * 1024;
+  static const lowTierLimitBytes = 256 * 1024 * 1024;
+
+  /// 两次配额检查的最小间隔。阅读时每章都全量算一遍总量太浪费。
+  static const quotaCheckInterval = Duration(seconds: 30);
+
+  /// 刚写入的书在这么久内一律不淘汰，避免刚缓存完就被自己挤掉。
+  /// 实例字段而非常量：单元测试需要把它置零才能构造淘汰场景。
+  Duration freshWindow = const Duration(hours: 24);
+
+  int _limit = defaultLimitBytes;
+  DateTime? _lastQuotaCheck;
+  Set<int> Function()? _protectedNovels;
   final Map<int, OfflineBook> _books = {};
   final Map<String, Set<int>> _illustrationOwners = {};
   final Map<int, int> _bookEpochs = {};
@@ -98,6 +125,31 @@ class OfflineCacheStore extends ChangeNotifier {
   Listenable bookChanges(int id) =>
       _bookChanges.putIfAbsent(id, FrameChangeNotifier.new);
   int get bytes => _books.values.fold(0, (total, book) => total + book.bytes);
+
+  /// 当前总量上限（字节）。
+  int get limit => _limit;
+
+  /// 是否已经超出上限（受保护的书太多时会一直为 true，此时停写新缓存）。
+  bool get overQuota => bytes > _limit;
+
+  /// 超出上限、但没有可淘汰对象时的状态，供 UI 提示用户。
+  bool get quotaBlocked => overQuota && _evictableBooks().isEmpty;
+
+  /// 受保护、不会被自动淘汰的书：书架收藏 + 有阅读记录的书。
+  ///
+  /// 由 `main.dart` 在组装时注入；未注入时保护名单为空，只靠 freshWindow 兜底。
+  void setProtectedNovels(Set<int> Function()? provider) {
+    _protectedNovels = provider;
+  }
+
+  /// 调整总量上限（设置页或性能档位切换时调用），并立即收敛一次。
+  Future<void> setLimit(int value) {
+    final next = value < 0 ? 0 : value;
+    if (next == _limit) return Future.value();
+    _limit = next;
+    _lastQuotaCheck = null;
+    return _serialize(_enforceQuota);
+  }
 
   CacheEpoch epochFor(int id) => (all: _allEpoch, book: _bookEpochs[id] ?? 0);
   bool isCurrent(int id, CacheEpoch epoch) => epochFor(id) == epoch;
@@ -218,6 +270,12 @@ class OfflineCacheStore extends ChangeNotifier {
       final novel = await readBook(id);
       if (novel == null) continue;
       final sizes = <int, int>{};
+      DateTime? touched;
+      void observe(DateTime? modified) {
+        if (modified == null) return;
+        if (touched == null || modified.isAfter(touched!)) touched = modified;
+      }
+
       await for (final body in entry.list(followLinks: false)) {
         if (body is! File) continue;
         final filename = body.uri.pathSegments.last;
@@ -225,13 +283,19 @@ class OfflineCacheStore extends ChangeNotifier {
         if (chapter == null) continue;
         final cid = int.tryParse(chapter.group(1)!);
         if (cid == null) continue;
-        final size = await body.length();
+        final stat = await body.stat();
+        final size = stat.size;
         if (size > 0 && size <= maxBodyBytes) sizes[cid] = size;
+        observe(stat.modified);
       }
+      // 目录快照本身也参与「最近使用」判断：只存过目录、还没下正文的书也要算。
+      final snapshot = File('${entry.path}/book.json');
+      if (await snapshot.exists()) observe((await snapshot.stat()).modified);
       found[id] = OfflineBook(
         novel: novel,
         chapterBytes: Map.unmodifiable(sizes),
         illustrationBytes: await _scanIllustrations(id),
+        lastTouched: touched,
       );
     }
     _books
@@ -245,6 +309,8 @@ class OfflineCacheStore extends ChangeNotifier {
     }
     _loaded = true;
     _changed();
+    // 启动扫描后收敛一次：否则历史超限的缓存永远不会回到上限以内。
+    await _enforceQuota();
   }
 
   Future<Novel?> readBook(int id) async {
@@ -412,6 +478,10 @@ class OfflineCacheStore extends ChangeNotifier {
       await _atomicWrite(_body(id, cid), encoded);
       _books[id] = previous._withChapter(cid, encoded.length);
       _changed(id);
+      // 回溯索引挂在这里而不是调用方：正文入缓存只有这一个入口，
+      // 正常阅读、批量预下载、人工编辑三条路径都要建索引。
+      unawaited(RecallIndex.forCache(directory).updateChapter(id, cid, text));
+      await _enforceQuotaThrottled();
       return true;
     });
   }
@@ -443,8 +513,75 @@ class OfflineCacheStore extends ChangeNotifier {
       _books[id] = updated;
       (_illustrationOwners[url] ??= {}).add(id);
       _changed(id);
+      await _enforceQuotaThrottled();
       return true;
     });
+  }
+
+  /// 可被自动淘汰的书，LRU 在前。
+  ///
+  /// 受保护（书架 / 有阅读记录）的书永不入选；刚写入 [freshWindow] 内的书也不选，
+  /// 避免「刚缓存完就被自己挤掉」。没有 lastTouched 的按最旧处理。
+  List<OfflineBook> _evictableBooks() {
+    final protected = _protectedNovels?.call() ?? const <int>{};
+    final cutoff = DateTime.now().subtract(freshWindow);
+    final candidates = <OfflineBook>[];
+    for (final book in _books.values) {
+      if (protected.contains(book.novel.id)) continue;
+      final touched = book.lastTouched;
+      if (touched != null && touched.isAfter(cutoff)) continue;
+      candidates.add(book);
+    }
+    candidates.sort((a, b) {
+      final left = a.lastTouched;
+      final right = b.lastTouched;
+      if (left == null && right == null) return 0;
+      if (left == null) return -1;
+      if (right == null) return 1;
+      return left.compareTo(right);
+    });
+    return candidates;
+  }
+
+  /// 把总量收敛到 [limit] 以内：整本删除，删到够为止。
+  ///
+  /// 保护优先于上限 —— 受保护的书再多也不删，宁可不缓存新的，也不动用户
+  /// 收藏或正在读的内容。
+  Future<void> _enforceQuota() async {
+    _lastQuotaCheck = DateTime.now();
+    if (bytes <= _limit) return;
+    var changed = false;
+    for (final book in _evictableBooks()) {
+      if (bytes <= _limit) break;
+      final id = book.novel.id;
+      final folder = _folder(id);
+      try {
+        if (await folder.exists()) await folder.delete(recursive: true);
+      } on FileSystemException {
+        continue;
+      }
+      _books.remove(id);
+      _bookEpochs[id] = (_bookEpochs[id] ?? 0) + 1;
+      RecallIndex.forCache(directory).forget(id);
+      _illustrationOwners.removeWhere((_, owners) {
+        owners.remove(id);
+        return owners.isEmpty;
+      });
+      changed = true;
+    }
+    if (changed) _changed();
+  }
+
+  /// 写入路径上的收敛：按 [quotaCheckInterval] 节流。
+  Future<void> _enforceQuotaThrottled() async {
+    // 纯时间节流：超限时也按 [quotaCheckInterval] 收敛，否则每写一章都要全量
+    // 扫描 + 淘汰，阅读时反而更卡。超限最多维持一个间隔，代价可接受。
+    final last = _lastQuotaCheck;
+    if (last != null &&
+        DateTime.now().difference(last) < quotaCheckInterval) {
+      return;
+    }
+    await _enforceQuota();
   }
 
   Future<void> removeBook(int id) {

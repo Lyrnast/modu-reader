@@ -23,9 +23,14 @@ covers and reading data remain the main subject.
 
 The 1536 × 1024 PNGs are retained as source art. The exact, lossless WebP
 versions keep the same dimensions; Flutter packages only the eight 117 WebP files
-listed in `pubspec.yaml`. The 110 sources remain available as historical material
-but are not packaged by the current Flutter registry. Native widgets consume
-the current 117 art in each host's appropriate format and focal crops.
+listed in `pubspec.yaml`. Native widgets consume the current 117 art in each
+host's appropriate format and focal crops.
+
+The earlier 110 set (8 PNG + 8 WebP, ~22 MB) was removed on 2026-12-06: no code,
+script or widget referenced it, the Flutter registry never packaged it, and it
+only inflated every clone and fork. The 117 set stays because iOS and HarmonyOS
+widgets read it. The 110 files are still reachable in git history
+(`git log -- assets/reading_art/`) if a historical comparison is ever needed.
 
 Reports, moments, excerpts and home widgets compose the art for their own aspect
 ratios. Keep names and excerpts in the ordinary text font: `ReadingSerifDisplay`

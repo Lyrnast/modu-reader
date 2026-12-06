@@ -17,6 +17,7 @@ import 'catalog.dart';
 import 'legacy_wenku_repository.dart';
 import 'library_state.dart';
 import 'local_platform.dart';
+import 'offline_cache.dart';
 import 'local_series_actions.dart';
 import 'listening/audio_output.dart';
 import 'listening/cache.dart';
@@ -115,6 +116,30 @@ Future<void> main() async {
   if (repository is OfflineNovelRepository) {
     ReaderIllustrationCache.shared.offlineReader =
         repository.cache.readIllustration;
+    // 离线缓存配额（O4）：书架收藏与有阅读记录的书永不自动淘汰；
+    // 上限随性能档位走（默认 512 MB，低性能档 256 MB）。
+    repository.cache.setProtectedNovels(() {
+      final ids = <int>{...state.shelf, ...state.recordedReadingIds};
+      // 预下载未读：还没开始读、但最近 7 天内批量缓存了 ≥5 章的书也算受保护，
+      // 否则「刚下好还没读」会被配额淘汰掉，等于白下。
+      final recent = DateTime.now().subtract(const Duration(days: 7));
+      for (final book in repository.cache.books) {
+        if (ids.contains(book.novel.id)) continue;
+        final touched = book.lastTouched;
+        if (touched == null || touched.isBefore(recent)) continue;
+        if (book.cachedCount < 5) continue;
+        if (state.readingPositions.containsKey(book.novel.id)) continue;
+        ids.add(book.novel.id);
+      }
+      return ids;
+    });
+    int limitFor(PerformancePreferences preferences) => preferences.enabled
+        ? OfflineCacheStore.lowTierLimitBytes
+        : OfflineCacheStore.defaultLimitBytes;
+    await repository.cache.setLimit(limitFor(state.performance));
+    performancePreferencesSignal.addListener(() {
+      repository.cache.setLimit(limitFor(performancePreferencesSignal.value));
+    });
   }
   if (repository is OfflineNovelRepository && repository.local != null) {
     await reconcileLocalSeries(repository.local!, state);

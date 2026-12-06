@@ -35,6 +35,40 @@ const _singleUrl =
 const _errorDetail = '订阅源加载失败时会带上具体原因（HTTP 状态、解析报错或网络异常摘要），不再是笼统的「请检查网络后重试」。';
 const _recall =
     '阅读时选中任意词句，工具条新增「前文回溯」：软件会从你读到的位置往前逐章检索这个词句，弹出窗口列出所有更早的出现位置并显示上下文，只看前文、绝不显示后文，避免剧透；点任意一条直接跳回原处。默认只查已缓存章节，可随时点「联网检索未缓存的章节」。整句在前面没有原样重复时，可一键改用句内片段重查。';
+const _perfConcurrency =
+    '低性能档（省电 / 电子墨水）下，书源搜索的并发上限从固定 24 降到 8，发热与掉帧明显缓解；'
+    '默认档仍为 24，搜索行为与上一版完全一致。';
+const _testHarness =
+    '新增单元测试基建：章节标题解析与预下载章序两个纯函数模块共 30 个用例，'
+    '覆盖空输入、越界、重复标题等边界；产品代码零改动。';
+const _docsAndChangelog =
+    '补齐工程文档：内置书源「逻辑源 + 镜像列表」数据草案（27 条入口归并为 18 个逻辑源）、'
+    '离线缓存配额与回溯索引两份设计方案（均未实装）、两个巨型文件的拆分盘点，'
+    '以及 CHANGELOG 缺失的 1.0.x 说明。';
+const _cacheQuota =
+    '离线缓存新增总量上限与自动淘汰：默认 512 MB，低性能档 256 MB，超过就按「最久未写」'
+    '整本清理。书架收藏与有阅读记录的书永不自动清理；受保护内容本身超限时改为停写新缓存，'
+    '不会删掉你正在读的书。';
+const _recallIndex =
+    '前文回溯新增章节候选索引：缓存正文时顺手记下每章的词句指纹，查询时直接跳过'
+    '必然不含该词句的章节，读得越深省得越多。索引只缩小范围，命中仍由原文判定，'
+    '所以结果与以前完全一致；老缓存章节照旧全扫，不会漏。';
+const _artCleanup =
+    '清理了 16 个已无任何界面、脚本与小组件引用的历史插画素材（约 22 MB）。这些素材'
+    '本来就不进安装包，删掉不影响 App 体积与显示，只是让每次 clone / fork 少背 22 MB；'
+    '当前在用的那一套插画完全不动。';
+const _release111Changes = [
+  _cacheQuota,
+  _recallIndex,
+  _artCleanup,
+];
+
+const _maintenanceChanges = [
+  _perfConcurrency,
+  _testHarness,
+  _docsAndChangelog,
+];
+
 const _changes = [
   _recall,
   _discoveryShelf,
@@ -73,7 +107,19 @@ $releaseRightsNotice
 
 **$currentReleaseSourcePolicy**
 
-### 本次更新
+### 本次更新（1.1.1）
+
+- $_cacheQuota
+- $_recallIndex
+- $_artCleanup
+
+### 上一版（1.1.0）
+
+- $_perfConcurrency
+- $_testHarness
+- $_docsAndChangelog
+
+### 功能一览（沿用 1.0.8）
 
 - $_shelfSelection
 - $_bookOverrides
@@ -98,16 +144,20 @@ const currentReleaseNotes = publicReleaseNotes;
 const currentReleaseSummary = [
   releaseFreeNotice,
   currentReleaseSourcePolicy,
+  ..._release111Changes,
+  ..._maintenanceChanges,
   ..._changes,
   releaseMaintenanceNotice,
 ];
 const currentReleaseSections = [
-  ReleaseSection('本次更新与后续维护', [
-    ..._changes,
+  ReleaseSection('1.1.1 本次更新', [
+    ..._release111Changes,
     releaseMaintenanceNotice,
     _androidInstall,
     _iosInstall,
     _harmonyInstall,
     _backup,
   ]),
+  ReleaseSection('1.1.0 维护更新', [..._maintenanceChanges]),
+  ReleaseSection('1.0.8 功能（本版沿用）', [..._changes]),
 ];
