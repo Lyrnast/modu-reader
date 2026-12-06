@@ -1,0 +1,378 @@
+{
+  "version": 1,
+  "note": "内置书源的「逻辑源 + 镜像列表」草案。只表达站点归并关系，不复制规则正文；过渡期由引擎按 primaryUrl 回查 builtin_sources.json 取规则。",
+  "originalFile": "assets/book_sources/builtin_sources.json",
+  "originalCount": 27,
+  "logicalCount": 18,
+  "sources": [
+    {
+      "id": "www-kushuge-com",
+      "name": "酷书阁",
+      "primaryUrl": "https://www.kushuge.com",
+      "ruleFingerprint": "a58b9162",
+      "confidence": "single",
+      "basis": "全库仅一条该站点入口",
+      "mirrors": [
+        {
+          "originalIndex": 0,
+          "url": "https://www.kushuge.com",
+          "name": "酷书阁",
+          "group": "通常书源",
+          "primary": true
+        }
+      ]
+    },
+    {
+      "id": "www-chamabooks-net",
+      "name": "茶马小说",
+      "primaryUrl": "https://www.chamabooks.net",
+      "ruleFingerprint": "c99b9119",
+      "confidence": "single",
+      "basis": "全库仅一条该站点入口",
+      "mirrors": [
+        {
+          "originalIndex": 1,
+          "url": "https://www.chamabooks.net",
+          "name": "茶马小说",
+          "group": "小说 书源",
+          "primary": true
+        }
+      ]
+    },
+    {
+      "id": "shengwu",
+      "name": "圣武书屋",
+      "primaryUrl": "https://www.sswsk.com/",
+      "ruleFingerprint": "8f45cbdc",
+      "confidence": "high",
+      "basis": "规则指纹完全一致（搜索 bookList 模板去域名后相同）",
+      "mirrors": [
+        {
+          "originalIndex": 2,
+          "url": "https://www.sswsk.com/",
+          "name": "圣武书屋",
+          "group": "优选书源",
+          "primary": true
+        },
+        {
+          "originalIndex": 17,
+          "url": "https://www.swskc.com/",
+          "name": "圣武书屋",
+          "group": "优选书源",
+          "primary": false
+        }
+      ]
+    },
+    {
+      "id": "www-4yt-net",
+      "name": "四月天网",
+      "primaryUrl": "https://www.4yt.net",
+      "ruleFingerprint": "9e09e78c",
+      "confidence": "single",
+      "basis": "全库仅一条该站点入口",
+      "mirrors": [
+        {
+          "originalIndex": 3,
+          "url": "https://www.4yt.net",
+          "name": "四月天网",
+          "group": "优质",
+          "primary": true
+        }
+      ]
+    },
+    {
+      "id": "www-wxsck-com",
+      "name": "万相书城",
+      "primaryUrl": "https://www.wxsck.com",
+      "ruleFingerprint": "6c2b9e3c",
+      "confidence": "single",
+      "basis": "全库仅一条该站点入口",
+      "mirrors": [
+        {
+          "originalIndex": 4,
+          "url": "https://www.wxsck.com",
+          "name": "万相书城",
+          "group": "阅读平台",
+          "primary": true
+        }
+      ]
+    },
+    {
+      "id": "wuer-shuku",
+      "name": "五二书库",
+      "primaryUrl": "https://www.po5.net",
+      "ruleFingerprint": "ce3c3ce7",
+      "confidence": "high",
+      "basis": "规则指纹完全一致（搜索 bookList 模板去域名后相同）",
+      "mirrors": [
+        {
+          "originalIndex": 5,
+          "url": "https://www.po5.net",
+          "name": "五二书库",
+          "group": "",
+          "primary": true
+        },
+        {
+          "originalIndex": 6,
+          "url": "https://www.po.net",
+          "name": "五二书库",
+          "group": "",
+          "primary": false
+        },
+        {
+          "originalIndex": 8,
+          "url": "https://po.net",
+          "name": "五二书库",
+          "group": "通常书源",
+          "primary": false
+        }
+      ]
+    },
+    {
+      "id": "www-ybswa-com",
+      "name": "夜伴书屋",
+      "primaryUrl": "https://www.ybswa.com",
+      "ruleFingerprint": "6c2b9e3c",
+      "confidence": "single",
+      "basis": "全库仅一条该站点入口",
+      "mirrors": [
+        {
+          "originalIndex": 7,
+          "url": "https://www.ybswa.com",
+          "name": "夜伴书屋",
+          "group": "阅读平台",
+          "primary": true
+        }
+      ]
+    },
+    {
+      "id": "www-sto66-com",
+      "name": "思兔阅读",
+      "primaryUrl": "https://www.sto66.com",
+      "ruleFingerprint": "88f8a62f",
+      "confidence": "single",
+      "basis": "全库仅一条该站点入口",
+      "mirrors": [
+        {
+          "originalIndex": 9,
+          "url": "https://www.sto66.com",
+          "name": "思兔阅读",
+          "group": "优选书源",
+          "primary": true
+        }
+      ]
+    },
+    {
+      "id": "sma-yueyouxs-com",
+      "name": "阅友小说",
+      "primaryUrl": "https://sma.yueyouxs.com",
+      "ruleFingerprint": "98bf25c2",
+      "confidence": "single",
+      "basis": "全库仅一条该站点入口",
+      "mirrors": [
+        {
+          "originalIndex": 10,
+          "url": "https://sma.yueyouxs.com",
+          "name": "阅友小说",
+          "group": "0206,酷安@三舞313书源",
+          "primary": true
+        }
+      ]
+    },
+    {
+      "id": "dubu",
+      "name": "独步小说",
+      "primaryUrl": "https://www.dbxsn.com",
+      "ruleFingerprint": "9196e973",
+      "confidence": "high",
+      "basis": "规则指纹完全一致（搜索 bookList 模板去域名后相同）",
+      "mirrors": [
+        {
+          "originalIndex": 11,
+          "url": "https://www.dbxsn.com",
+          "name": "独步小说",
+          "group": "0",
+          "primary": true
+        },
+        {
+          "originalIndex": 22,
+          "url": "https://www.dbxsd.com",
+          "name": "独步小说",
+          "group": "",
+          "primary": false
+        }
+      ]
+    },
+    {
+      "id": "sudugu520-com",
+      "name": "速读谷",
+      "primaryUrl": "https://sudugu520.com",
+      "ruleFingerprint": "09cabba0",
+      "confidence": "single",
+      "basis": "全库仅一条该站点入口",
+      "mirrors": [
+        {
+          "originalIndex": 12,
+          "url": "https://sudugu520.com",
+          "name": "速读谷",
+          "group": "通常书源 ,快速书源",
+          "primary": true
+        }
+      ]
+    },
+    {
+      "id": "boluobao",
+      "name": "菠萝包轻小说",
+      "primaryUrl": "https://api.sfacg.com",
+      "ruleFingerprint": "a4dbe12f",
+      "confidence": "high",
+      "basis": "规则指纹完全一致（搜索 bookList 模板去域名后相同）",
+      "mirrors": [
+        {
+          "originalIndex": 13,
+          "url": "https://api.sfacg.com",
+          "name": "菠萝包轻小说",
+          "group": "轻小说",
+          "primary": true
+        },
+        {
+          "originalIndex": 15,
+          "url": "https://api.sfacg.com已校验",
+          "name": "菠萝包轻小说",
+          "group": "",
+          "primary": false
+        },
+        {
+          "originalIndex": 20,
+          "url": "https://minipapi.sfacg.com",
+          "name": "菠萝包轻小说",
+          "group": "看书",
+          "primary": false
+        },
+        {
+          "originalIndex": 26,
+          "url": "https://m.sfacg.com",
+          "name": "菠萝包轻小说",
+          "group": "番茄SF七猫",
+          "primary": false
+        }
+      ]
+    },
+    {
+      "id": "www-kxwx-org",
+      "name": "开心文学网",
+      "primaryUrl": "https://www.kxwx.org",
+      "ruleFingerprint": "4308bc9d",
+      "confidence": "single",
+      "basis": "全库仅一条该站点入口",
+      "mirrors": [
+        {
+          "originalIndex": 14,
+          "url": "https://www.kxwx.org",
+          "name": "开心文学网",
+          "group": "自制,2026 年 2 月校验成功",
+          "primary": true
+        }
+      ]
+    },
+    {
+      "id": "www-biquge5200-cc",
+      "name": "笔趣阁",
+      "primaryUrl": "https://www.biquge5200.cc",
+      "ruleFingerprint": "3de1f6c6",
+      "confidence": "single",
+      "basis": "全库仅一条该站点入口",
+      "mirrors": [
+        {
+          "originalIndex": 16,
+          "url": "https://www.biquge5200.cc",
+          "name": "笔趣阁",
+          "group": "",
+          "primary": true
+        }
+      ]
+    },
+    {
+      "id": "www-uukan-org",
+      "name": "看书",
+      "primaryUrl": "https://www.uukan.org",
+      "ruleFingerprint": "a111b49d",
+      "confidence": "single",
+      "basis": "全库仅一条该站点入口",
+      "mirrors": [
+        {
+          "originalIndex": 18,
+          "url": "https://www.uukan.org",
+          "name": "看书",
+          "group": "通常书源 ,快速书源",
+          "primary": true
+        }
+      ]
+    },
+    {
+      "id": "cuoceng",
+      "name": "错层小说",
+      "primaryUrl": "https://m.cuoceng.com/",
+      "ruleFingerprint": "c6bb377f",
+      "confidence": "high",
+      "basis": "规则指纹完全一致（搜索 bookList 模板去域名后相同）",
+      "mirrors": [
+        {
+          "originalIndex": 19,
+          "url": "https://m.cuoceng.com/",
+          "name": "错层小说",
+          "group": "书源验证",
+          "primary": true
+        },
+        {
+          "originalIndex": 23,
+          "url": "https://www.cuoceng.org/",
+          "name": "错层小说",
+          "group": "快速书源 ,通常书源",
+          "primary": false
+        },
+        {
+          "originalIndex": 24,
+          "url": "https://m.cuoceng.org/",
+          "name": "错层小说网",
+          "group": "",
+          "primary": false
+        }
+      ]
+    },
+    {
+      "id": "web-plent-top-reader-source-main-public",
+      "name": "墨阁阅读",
+      "primaryUrl": "https://web.plent.top/reader-source/main/public",
+      "ruleFingerprint": "8b0c5065",
+      "confidence": "single",
+      "basis": "全库仅一条该站点入口",
+      "mirrors": [
+        {
+          "originalIndex": 21,
+          "url": "https://web.plent.top/reader-source/main/public",
+          "name": "墨阁阅读",
+          "group": "墨阁",
+          "primary": true
+        }
+      ]
+    },
+    {
+      "id": "wuer-suspect-52shuku",
+      "name": "五二",
+      "primaryUrl": "https://www.52shuku.net/",
+      "ruleFingerprint": "f0f60216",
+      "confidence": "suspect",
+      "basis": "名称与五二书库同源，但搜索规则指纹不同，按「不凭名称合并」保持独立",
+      "mirrors": [
+        {
+          "originalIndex": 25,
+          "url": "https://www.52shuku.net/",
+          "name": "五二",
+          "group": "优选书源",
+          "primary": true
+        }
+      ]
+    }
+  ]
+}
