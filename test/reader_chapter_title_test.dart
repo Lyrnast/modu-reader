@@ -75,6 +75,26 @@ void main() {
       expect(parts.label, '第999章');
       expect(parts.name.startsWith('很长的章名'), isTrue);
     });
+
+    test('重复标题：解析是纯函数，同一标题多次解析结果一致', () {
+      // 盗版站常见「第5章 重逢」这种同名章节，模块不做去重也不缓存状态，
+      // 所以同一个标题解析多次必须给出完全相同的结果。
+      const title = '第5章 重逢';
+      final first = splitReaderChapterTitle(title);
+      final second = splitReaderChapterTitle(title);
+      expect(second.label, first.label);
+      expect(second.name, first.name);
+      expect(first.label, '第5章');
+      expect(first.name, '重逢');
+    });
+
+    test('章名相同、章号不同的两个标题不会被互相影响', () {
+      final a = splitReaderChapterTitle('第5章 重逢');
+      final b = splitReaderChapterTitle('第6章 重逢');
+      expect(a.label, '第5章');
+      expect(b.label, '第6章');
+      expect(a.name, b.name, reason: '章名相同属正常现象，不应被改写');
+    });
   });
 
   group('回退函数', () {
