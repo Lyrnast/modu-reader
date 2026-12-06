@@ -87,11 +87,15 @@ internal class BookSourceHttp(
     private val searching = ThreadLocal<Int>()
     private val batchCalls = ThreadLocal<MutableSet<Call>>()
     @Volatile private var searchGeneration = 0
+    // 超时三层口径：通用请求走下面这组，其中 callTimeout 是整通调用的总上限，必须不小于
+    // read/writeTimeout（原先 15s 小于 readTimeout 25s，读超时永远等不到就先被总上限掐断）；
+    // 文件/资源下载单请求放宽到 ResourceTimeoutMillis（经 executeSourceCall 的 timeoutMillis
+    // 覆盖 callTimeout）；批量 fetchAll 另有 batchTimeoutMillis 做整批兜底。
     private val client = OkHttpClient.Builder()
         .connectTimeout(12, TimeUnit.SECONDS)
         .readTimeout(25, TimeUnit.SECONDS)
         .writeTimeout(25, TimeUnit.SECONDS)
-        .callTimeout(15, TimeUnit.SECONDS)
+        .callTimeout(30, TimeUnit.SECONDS)
         .followRedirects(true)
         .followSslRedirects(true)
         .addNetworkInterceptor { chain ->
@@ -429,7 +433,7 @@ internal class BookSourceHttp(
 
     fun fetchFileBytes(source: BookSource, spec: RequestSpec): ByteArray {
         val prepared = prepareSpec(source, spec)
-        return executeSourceCall(source, prepared, timeoutMillis = 120_000) { response ->
+        return executeSourceCall(source, prepared, timeoutMillis = ResourceTimeoutMillis) { response ->
             if (!response.isSuccessful) {
                 throw IllegalStateException("来源返回 HTTP ${response.code}")
             }
@@ -445,7 +449,7 @@ internal class BookSourceHttp(
 
     fun downloadResource(source: BookSource, spec: RequestSpec, directory: File): File {
         val prepared = prepareSpec(source, spec)
-        return executeSourceCall(source, prepared, timeoutMillis = 120_000) { response ->
+        return executeSourceCall(source, prepared, timeoutMillis = ResourceTimeoutMillis) { response ->
             check(response.isSuccessful) { "资源返回 HTTP ${response.code}" }
             val body = response.body ?: error("资源响应为空")
             val type = body.contentType()?.let { "${it.type}/${it.subtype}" }
@@ -930,6 +934,9 @@ internal class BookSourceHttp(
 
         /** fetchAll 单批的整体兜底超时：worker 卡在限速器或 WebView latch 上时不再永久挂住。 */
         private const val batchTimeoutMillis = 180_000L
+
+        /** 文件/资源下载的单请求超时：比通用请求的 callTimeout 宽，容忍慢速大文件。 */
+        private const val ResourceTimeoutMillis = 120_000L
 
         /** 每个 dnsIp 一个 OkHttpClient，书源可以随便写，必须有上限。 */
         private const val dnsClientLimit = 16
