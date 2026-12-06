@@ -99,6 +99,9 @@ class OfflineCacheStore extends ChangeNotifier {
 
   /// 刚写入的书在这么久内一律不淘汰，避免刚缓存完就被自己挤掉。
   /// 实例字段而非常量：单元测试需要把它置零才能构造淘汰场景。
+  /// 取舍：窗口内的书即使未受保护也不淘汰，总量可能在窗口期内暂时超过
+  /// 上限，配额不是硬顶；[quotaBlocked] 也只在窗口外仍超限且无可淘汰
+  /// 对象时才成立。详见 `docs/O4-offline-cache-quota.md` 的实现补充。
   Duration freshWindow = const Duration(hours: 24);
 
   int _limit = defaultLimitBytes;
@@ -475,6 +478,9 @@ class OfflineCacheStore extends ChangeNotifier {
       if (previous == null || !previous.chapterIds.contains(cid)) {
         return false;
       }
+      // 写入前预检（O4 方案 §四）：已超限且无可淘汰对象时拒绝本次写入，
+      // 否则只剩 quotaBlocked 一个标志位，缓存仍会越过上限继续增长。
+      if (quotaBlocked) return false;
       await _atomicWrite(_body(id, cid), encoded);
       _books[id] = previous._withChapter(cid, encoded.length);
       _changed(id);
@@ -500,6 +506,8 @@ class OfflineCacheStore extends ChangeNotifier {
       if (!isCurrent(id, epoch)) return false;
       final previous = _books[id];
       if (previous == null) return false;
+      // 同 saveChapter：超限且无可淘汰对象时停写（O4 方案 §四）。
+      if (quotaBlocked) return false;
       final updated = previous._withIllustration(url, bytes.length);
       final manifest = _encodeMetadata({
         'version': 1,

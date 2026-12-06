@@ -79,13 +79,39 @@ void main() {
   });
 
   test('受保护内容本身超限时：不删，只标记 blocked 并停写', () async {
-    await seed(store, 1);
+    // 3 章的书只先存 2 章，留一章验证 blocked 后确实写不进去。
+    final novel = _novel(1, chapters: 3);
+    await store.saveBook(novel, epoch: store.epochFor(1));
+    for (final chapter in novel.chapters.take(2)) {
+      await store.saveChapter(
+        1,
+        chapter.id,
+        '正文内容' * 4000,
+        epoch: store.epochFor(1),
+      );
+    }
     store.setProtectedNovels(() => <int>{1});
     await store.setLimit(1024);
 
     expect(store.book(1), isNotNull);
     expect(store.overQuota, isTrue);
     expect(store.quotaBlocked, isTrue, reason: '没有可淘汰对象时应能查询到该状态');
+
+    // 「停写」要动真格：blocked 状态下新章节应被拒绝，且不落盘、不增体积。
+    final bytesBefore = store.bytes;
+    final written = await store.saveChapter(
+      1,
+      3,
+      '正文内容' * 4000,
+      epoch: store.epochFor(1),
+    );
+    expect(written, isFalse, reason: 'blocked 时应拒绝新写入');
+    expect(store.bytes, bytesBefore);
+    expect(
+      File('${root.path}/b1/c3.txt').existsSync(),
+      isFalse,
+      reason: '被拒绝的写入不应落盘',
+    );
   });
 
   test('按最近写入最旧先淘汰', () async {
