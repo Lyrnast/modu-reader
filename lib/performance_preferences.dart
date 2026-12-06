@@ -10,6 +10,14 @@ const int defaultSearchConcurrency = 24;
 /// [PerformancePreferences.searchConcurrency] 里取 8 的理由。
 const int lowTierSearchConcurrency = 8;
 
+/// 当前生效性能档位的全局广播。
+///
+/// 由 `LibraryState` 在装载、恢复与切换档位时写入；数据层（如
+/// `BookSourceRepository` 的搜索并发）订阅它，这样不必把整份 UI 状态传进
+/// 书源层。默认值是默认档（24 并发），所以在任何写入之前行为与改动前一致。
+final ValueNotifier<PerformancePreferences> performancePreferencesSignal =
+    ValueNotifier<PerformancePreferences>(const PerformancePreferences());
+
 enum PerformanceEffect {
   glass('performanceGlass', '液态玻璃折射', '关闭后使用奶白色轻量底板'),
   blur('performanceBlur', '背景模糊', '玻璃底板和封面背景的实时模糊'),

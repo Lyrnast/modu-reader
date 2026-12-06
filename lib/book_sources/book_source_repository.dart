@@ -170,6 +170,14 @@ class BookSourceRepository extends NovelRepository
       store: store,
       identities: identities,
     );
+    // 性能档位决定搜索并发（默认 24，低性能档 8）。先取当前值，再订阅后续切换；
+    // 这个仓库与 App 同生命周期，所以不摘监听。
+    repository.applyPerformancePreferences(performancePreferencesSignal.value);
+    performancePreferencesSignal.addListener(
+      () => repository.applyPerformancePreferences(
+        performancePreferencesSignal.value,
+      ),
+    );
     if (loadError != null) {
       repository
         .._prepared = true
@@ -761,7 +769,7 @@ class BookSourceRepository extends NovelRepository
   /// [concurrency]），[tierWorkerCountsFor] 按同一比例缩放，默认档 24 时
   /// 结果仍是 16/6/2。
   static const List<int> _tierWorkerRatios = <int>[16, 6, 2];
-  static const int _tierWorkerRatioSum = 24;
+  static const int _tierWorkerRatioSum = defaultSearchConcurrency;
 
   /// 把总并发 [total] 按 [_tierWorkerRatios] 分配成三档 worker 数。
   ///
